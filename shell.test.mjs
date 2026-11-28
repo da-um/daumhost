@@ -89,16 +89,24 @@ test('requests awaiting approval wait in turn, shown in the order they came', as
   } finally { f.close(); }
 });
 
-test('YOLO requires local administrator, permits outside cwd, and resets on revocation and recreation', async () => {
+test('YOLO requires local administrator, permits outside cwd, persists across revoke and recreation', async () => {
   const f = fixture();
   try {
     assert.throws(() => f.gate.setYolo(true), /administrator/);
-    const gate = createShellGate({ workspaces: () => [{ name: 'test', path: f.workspace }], policy: () => f.policy, save() {}, admin: true });
+    let saved = 0;
+    const gate = createShellGate({ workspaces: () => [{ name: 'test', path: f.workspace }], policy: () => f.policy, save() { saved++; }, admin: true });
     gate.setYolo(true);
+    assert.equal(f.policy.yolo, true);
+    assert.equal(saved, 1);
     assert.equal((await gate.authorize({ command: 'pwd', cwd: '..' })).approval, 'yolo');
     gate.revoke();
+    assert.equal(gate.state().mode, 'yolo');
+    assert.equal(createShellGate({ workspaces: () => [], policy: () => f.policy, save() {}, admin: true }).state().mode, 'yolo');
+    assert.equal(createShellGate({ workspaces: () => [], policy: () => f.policy, save() {}, admin: false }).state().mode, 'auto');
+    gate.setYolo(false);
+    assert.equal(f.policy.yolo, false);
+    assert.equal(saved, 2);
     assert.equal(gate.state().mode, 'auto');
-    assert.equal(createShellGate({ workspaces: () => [], policy: () => f.policy, save() {}, admin: true }).state().mode, 'auto');
     f.policy.enabled = false;
     assert.throws(() => gate.setYolo(true), /enabled/);
   } finally { f.close(); }

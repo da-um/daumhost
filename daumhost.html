@@ -2460,7 +2460,7 @@
                 <input type="checkbox" id="shell-enabled" role="switch" />
               </label>
               <div class="row">
-                <div class="text"><b>YOLO 模式</b><small>允许任意命令和任意工作目录，无需审批。只能在 daumhost 以管理员身份运行时开启；暂停接收任务、重新连接或重启后自动关闭。</small><small id="shell-admin"></small></div>
+                <div class="text"><b>YOLO 模式</b><small>允许任意命令和任意工作目录，无需审批。只能在 daumhost 以管理员身份运行时开启，开关状态会自动保存并在下次启动时继承。</small><small id="shell-admin"></small></div>
                 <div class="ctl"><button type="button" id="shell-yolo">开启 YOLO</button></div>
               </div>
             </div>
@@ -3846,7 +3846,7 @@
       $('#shell-enabled').addEventListener('change', (event) => shellPost('enabled', { on: event.target.checked }));
       $('#shell-yolo').addEventListener('click', () => {
         const on = S.shell.mode !== 'yolo';
-        if (!on || confirm('开启后，在这次运行期间，服务器可以用 daumhost 账户的权限执行任意 Shell 命令，并使用任意工作目录。确定开启 YOLO 吗？')) act($('#shell-yolo'), () => shellPost('yolo', { on }), false);
+        if (!on || confirm('开启后，在手动关闭前（含重启后继承），服务器可以用 daumhost 账户的权限执行任意 Shell 命令，并使用任意工作目录。确定开启 YOLO 吗？')) act($('#shell-yolo'), () => shellPost('yolo', { on }), false);
       });
 
       // ——— 设置 · 本机, and 更新与关于 ———

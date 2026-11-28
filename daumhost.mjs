@@ -91,7 +91,7 @@ let config = {
   // the folders jobs may work in, [{ name, path, env }] (workspace.mjs)
   workspaces: [],
   paused: false,
-  shell: { enabled: false, rules: [] },
+  shell: { enabled: false, yolo: false, rules: [] },
   // how many jobs may run at once
   parallel: 2,
   // what the server may do to the workspaces: 'off', 'ask' (each change waits for the owner's
@@ -107,7 +107,7 @@ try {
   config = { ...config, ...saved, ssh: { ...config.ssh, ...saved.ssh } };
 } catch {}
 const save = () => writeFileSync(CONFIG, JSON.stringify(config, null, 2));
-config.shell = { enabled: false, rules: [], ...config.shell };
+config.shell = { enabled: false, yolo: false, rules: [], ...config.shell };
 /** the workspaces, as jobs see them */
 const workspaces = () => resolveWorkspaces(config.workspaces);
 /** how many jobs may run at once */
@@ -1097,9 +1097,12 @@ const ui = createServer(async (req, res) => {
     if (path === '/shell/enabled') {
       if (typeof data.on !== 'boolean') throw new Error('on must be boolean');
       config.shell.enabled = data.on;
-      if (!data.on) shellGate.revoke();
+      if (!data.on) {
+        config.shell.yolo = false;
+        shellGate.revoke();
+      }
       save();
-      note('shell', `Shell 任务：${data.on ? '已开启（auto 模式）' : '已关闭'}`);
+      note('shell', `Shell 任务：${data.on ? `已开启（${shellGate.state().mode === 'yolo' ? 'YOLO' : 'auto'} 模式）` : '已关闭'}`);
     } else if (path === '/shell/yolo') {
       shellGate.setYolo(data.on);
     } else if (path === '/shell/decide') {

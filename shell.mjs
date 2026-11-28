@@ -78,7 +78,7 @@ export function createApprovals({ timeout = 300000, max = 8, changed = () => {} 
 /** the gate for Shell jobs: `workspaces()`, the registered ones ([{ name, path }]); a job names one,
  *  or gets the first (in YOLO, with none registered, the home folder) */
 export function createShellGate({ workspaces, policy, save, admin = false, changed = () => {}, audit = () => {}, reviewTimeout = 300000 }) {
-  let yolo = false;
+  let yolo = Boolean(admin && policy().enabled && policy().yolo);
   const approvals = createApprovals({ timeout: reviewTimeout, changed });
   const state = () => ({ mode: !policy().enabled ? 'disabled' : yolo ? 'yolo' : 'auto', admin, workspaces: workspaces().map((w) => w.name), pending: approvals.head(), behind: approvals.behind(), rules: policy().rules ?? [] });
   function rootOf(name) {
@@ -88,7 +88,11 @@ export function createShellGate({ workspaces, policy, save, admin = false, chang
     if (name && !w) throw new Error(`no workspace "${name}" on this machine`);
     return w ? { name: w.name, path: w.path } : { name: null, path: yolo ? homedir() : null };
   }
-  const revoke = () => { yolo = false; approvals.clear(); changed(); };
+  const revoke = () => {
+    if (!policy().enabled) yolo = false;
+    approvals.clear();
+    changed();
+  };
   return {
     state,
     revoke,
@@ -96,7 +100,9 @@ export function createShellGate({ workspaces, policy, save, admin = false, chang
       if (typeof on !== 'boolean') throw new Error('on must be boolean');
       if (on && (!admin || !policy().enabled)) throw new Error('YOLO requires an elevated administrator daumhost and shell enabled');
       yolo = on;
-      audit(`Shell 模式：${on ? 'YOLO（仅限本次会话，管理员权限）' : 'auto'}`);
+      policy().yolo = on;
+      save();
+      audit(`Shell 模式：${on ? 'YOLO（管理员权限，已持久化）' : 'auto'}`);
       changed();
     },
     remove(index) {
