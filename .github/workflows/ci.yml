@@ -90,7 +90,7 @@ jobs:
       - name: Run Bidirectional Relay Auth & GitHub Auto-Update E2E tests
         run: node scripts/e2e_relay_and_update.mjs
 
-      - name: Run Signed Release Manifest & Rollback E2E verification
+      - name: Run Signed Release Manifest, Restart & Real-Failure Rollback E2E verification
         run: node scripts/e2e_release_verify.mjs
 
       - name: Install Playwright Chromium for UI interaction tests
@@ -106,33 +106,41 @@ jobs:
       - name: Run UI interactive tests and capture screenshots
         run: node scripts/e2e_ui.mjs
 
-      - name: Desktop shell startup smoke test (Linux / Xvfb)
+      - name: Desktop + Daemon real linkage smoke test (Linux / Xvfb)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p ci-artifacts/logs ci-artifacts/screenshots /tmp/daumhost-desk-data
-          DAUMHOST_PORT=17720 DAUMHOST_UI_PORT=17820 DAUMHOST_DATA_DIR=/tmp/daumhost-desk-data \
-            ./target/release/daumhostd > ci-artifacts/logs/desktop-daemon-linux.log 2>&1 &
-          DAEMON_PID=$!
-          trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
-
-          for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:17820/state >/dev/null 2>&1; then break; fi
-            sleep 0.2
-          done
-
+          # Launch daumhost-desktop directly WITHOUT pre-starting daumhostd to prove real desktop->daemon spawn linkage
           xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            export DAUMHOST_PORT=17720
             export DAUMHOST_UI_PORT=17820
+            export DAUMHOST_DATA_DIR=/tmp/daumhost-desk-data
+            export DAUMHOST_WEB_DIST="$(pwd)/apps/web/dist"
+            export DAUMHOST_DAEMON_BIN="$(pwd)/target/release/daumhostd"
             ./apps/desktop/src-tauri/target/release/daumhost-desktop > ci-artifacts/logs/desktop-app-linux.log 2>&1 &
             APP_PID=$!
-            sleep 6
+            trap "kill $APP_PID 2>/dev/null || true; pkill -f daumhostd || true" EXIT
+
+            READY=0
+            for i in $(seq 1 40); do
+              if curl -sf http://127.0.0.1:17820/state >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+              sleep 0.25
+            done
+            if [[ "$READY" -ne 1 ]]; then
+              echo "Desktop app failed to launch daumhostd on port 17820"
+              exit 1
+            fi
             kill -0 $APP_PID
+            sleep 3
             scrot ci-artifacts/screenshots/06-desktop-linux.png || true
-            kill $APP_PID 2>/dev/null || true
           '
 
-      - name: Desktop shell startup smoke test (Windows)
+      - name: Desktop + Daemon real linkage smoke test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -141,19 +149,24 @@ jobs:
           $env:DAUMHOST_PORT = "17720"
           $env:DAUMHOST_UI_PORT = "17820"
           $env:DAUMHOST_DATA_DIR = "$env:TEMP\daumhost-desk-data"
+          $env:DAUMHOST_WEB_DIST = (Resolve-Path ".\apps\web\dist").Path
+          $env:DAUMHOST_DAEMON_BIN = (Resolve-Path ".\target\release\daumhostd.exe").Path
 
-          $daemon = Start-Process -FilePath ".\target\release\daumhostd.exe" -RedirectStandardOutput "ci-artifacts/logs/desktop-daemon-win.log" -RedirectStandardError "ci-artifacts/logs/desktop-daemon-win.err.log" -PassThru
+          # Launch daumhost-desktop directly WITHOUT pre-starting daumhostd to prove real desktop->daemon spawn linkage
+          $app = Start-Process -FilePath ".\apps\desktop\src-tauri\target\release\daumhost-desktop.exe" -PassThru
           try {
+            $ready = $false
             for ($i = 0; $i -lt 40; $i++) {
               try {
                 $resp = Invoke-WebRequest -Uri "http://127.0.0.1:17820/state" -UseBasicParsing -TimeoutSec 2
-                if ($resp.StatusCode -eq 200) { break }
+                if ($resp.StatusCode -eq 200) { $ready = $true; break }
               } catch {}
               Start-Sleep -Milliseconds 250
             }
-
-            $app = Start-Process -FilePath ".\apps\desktop\src-tauri\target\release\daumhost-desktop.exe" -PassThru
-            Start-Sleep -Seconds 6
+            if (-not $ready) {
+              throw "daumhost-desktop.exe failed to spawn daumhostd.exe on port 17820"
+            }
+            Start-Sleep -Seconds 3
             if ($app.HasExited) {
               throw "daumhost-desktop.exe exited prematurely with code $($app.ExitCode)"
             }
@@ -166,10 +179,9 @@ jobs:
             $bmp.Save((Resolve-Path "ci-artifacts/screenshots").Path + "\06-desktop-windows.png")
             $gfx.Dispose()
             $bmp.Dispose()
-
-            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
           } finally {
-            Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+            Get-Process -Name "daumhostd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
       - name: Collect build artifacts

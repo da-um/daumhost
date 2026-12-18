@@ -255,17 +255,16 @@ impl RelaySupervisor {
 
 fn parse_relay_url(raw_url: &str, token: &str) -> CoreResult<(String, u16, String)> {
     let trimmed = raw_url.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
+        return Err(CoreError::InvalidInput(
+            "direct TLS relay URL is not supported yet; terminate TLS at a local proxy or SSH tunnel and connect via http://".into(),
+        ));
+    }
     let rest = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("wss://"))
         .unwrap_or(trimmed);
-    let default_port = if trimmed.starts_with("https://") || trimmed.starts_with("wss://") {
-        443
-    } else {
-        80
-    };
+    let default_port = 80;
     let (host_port, existing_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -291,6 +290,11 @@ fn parse_relay_url(raw_url: &str, token: &str) -> CoreResult<(String, u16, Strin
             "relay token missing (set token or include /<token> in URL)".into(),
         ));
     };
+    if host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CoreError::InvalidInput("relay URL or token contains invalid characters".into()));
+    }
     Ok((host, port, path))
 }
 

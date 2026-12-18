@@ -89,6 +89,7 @@ pub fn build_ui_router(app: Arc<DaemonApp>, web_dist: PathBuf) -> Router {
         .route("/update/check", post(post_update_check))
         .route("/update/apply", post(post_update_apply))
         .route("/update/rollback", post(post_update_rollback))
+        .route("/update/restart", post(post_update_restart))
         .route("/quit", post(post_quit))
         .with_state(state)
 }
@@ -804,6 +805,48 @@ async fn post_update_rollback(State(st): State<UiState>, headers: HeaderMap) -> 
         .into_response(),
         Err(e) => err_400(e),
     }
+}
+
+async fn post_update_restart(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, true) {
+        return c.into_response();
+    }
+    st.app.runtime.write().unwrap().quitting = true;
+    if let Some(ref sup) = *st.app.tunnel.lock().unwrap() {
+        sup.stop();
+    }
+    if let Some(ref rsup) = *st.app.relay.lock().unwrap() {
+        rsup.stop();
+    }
+    let supervised = std::env::var("DAUMHOST_SUPERVISED").ok().as_deref() == Some("1");
+    let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| st.app.root_dir.clone());
+    let exe_name = if cfg!(windows) { "daumhostd.exe" } else { "daumhostd" };
+    let updated_bin = install_dir.join(exe_name);
+    let target_exe = if updated_bin.exists() {
+        updated_bin
+    } else {
+        std::env::current_exe().unwrap_or(updated_bin)
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        if supervised {
+            // Desktop shell supervisor watches for exit code 42 and respawns updated daumhostd
+            std::process::exit(42);
+        } else {
+            let _ = std::process::Command::new(&target_exe)
+                .args(&args)
+                .env("DAUMHOST_RESTART_DELAY_MS", "400")
+                .spawn();
+            std::process::exit(0);
+        }
+    });
+    Json(serde_json::json!({ "ok": true, "restarting": true, "supervised": supervised })).into_response()
 }
 
 fn content_type_for(path: &Path) -> &'static str {

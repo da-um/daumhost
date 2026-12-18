@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * End-to-End Release Pipeline & Auto-Update Verification:
- *   1. Generates or uses a real Ed25519 keypair + signed multi-platform release.json via scripts/release_manifest.mjs
+ * End-to-End Release Pipeline, Real Binary Update, Restart & Failure Rollback Verification:
+ *   1. Generates or uses an Ed25519 keypair + signed multi-platform release.json via scripts/release_manifest.mjs
  *   2. Serves the signed release.json and both Linux & Windows assets from a local GitHub Releases mock
  *   3. Starts the real `daumhostd` binary and verifies:
- *      - Version detection (stable vs preview)
- *      - Platform filtering (installs ONLY current platform binary, ignores other platform)
+ *      - Version detection & platform filtering (installs ONLY current platform binary)
  *      - Ed25519 signature + SHA-256 verification
- *      - Real post-install `daumhostd --version` native binary self-check
- *      - Automatic rollback when post-install self-check fails (corrupt/failing binary)
- *      - Tampered signature rejection
+ *      - Real post-install native `daumhostd --version` execution check
+ *      - Real `POST /update/restart` exit code 42 in supervised (desktop) mode
+ *      - Manual rollback restores prior version
+ *      - Tampered Ed25519 signature is strictly rejected
+ *      - REAL corrupt native binary (valid ELF/PE magic + broken body, validly signed) fails
+ *        real execution self-check and triggers AUTOMATIC rollback (without simulated failure flags!)
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -38,20 +40,31 @@ function parseArgs(argv) {
 
 const cliArgs = parseArgs(process.argv.slice(2));
 const daemonBin = path.resolve(cliArgs.daemon || path.join(rootDir, 'target', 'release', `daumhostd${ext}`));
+const webDist = path.resolve(cliArgs['web-dist'] || path.join(rootDir, 'apps', 'web', 'dist'));
 if (!fs.existsSync(daemonBin)) {
   throw new Error(`daumhostd binary not found: ${daemonBin}`);
 }
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'daumhost-rel-e2e-'));
 const assetsDir = path.join(tmpRoot, 'assets');
+const corruptAssetsDir = path.join(tmpRoot, 'corrupt-assets');
 const installDir = path.join(tmpRoot, 'install');
 const dataDir = path.join(tmpRoot, 'data');
-const webDist = path.join(rootDir, 'apps', 'web', 'dist');
 fs.mkdirSync(assetsDir, { recursive: true });
+fs.mkdirSync(corruptAssetsDir, { recursive: true });
 fs.mkdirSync(installDir, { recursive: true });
 fs.mkdirSync(dataDir, { recursive: true });
 
-// Generate an ephemeral Ed25519 keypair if DAUMHOST_RELEASE_PRIVATE_KEY is not provided
+// Read current version from binary so our test release is strictly newer than the running binary
+const curVerOut = spawnSync(daemonBin, ['--version'], { encoding: 'utf8' });
+if (curVerOut.status !== 0) throw new Error(`Failed running ${daemonBin} --version: ${curVerOut.stderr}`);
+const curVerMatch = (curVerOut.stdout || '').match(/(\d+)\.(\d+)\.(\d+)/);
+if (!curVerMatch) throw new Error(`Unexpected --version output: ${curVerOut.stdout}`);
+const [maj, min, pat] = curVerMatch.slice(1).map(Number);
+const nextValidVer = `${maj}.${min}.${pat + 1}`;
+const tamperedVer = `${maj}.${min}.${pat + 2}`;
+const corruptVer = `${maj}.${min}.${pat + 3}`;
+
 let privPem = process.env.DAUMHOST_RELEASE_PRIVATE_KEY || '';
 let pubPem = process.env.DAUMHOST_RELEASE_PUBLIC_KEY || '';
 const useCompiledPubKey = Boolean(cliArgs['use-compiled-pubkey']);
@@ -69,28 +82,27 @@ if (!privPem) {
   pubPem = res.stdout;
 }
 
-// Seed initial "old" binary in installDir so we can verify backup + rollback
 const targetRelName = isWin ? 'daumhostd.exe' : 'daumhostd';
 const otherRelName = isWin ? 'daumhostd' : 'daumhostd.exe';
-const originalMarker = Buffer.from('OLD-DAUMHOSTD-0.9.0-BACKUP-CHECK');
+const originalMarker = Buffer.from('OLD-DAUMHOSTD-BACKUP-CHECK');
 fs.writeFileSync(path.join(installDir, targetRelName), originalMarker);
 
-// Stage real current-platform binary + dummy other-platform binary into assetsDir
 const curAssetName = isWin ? 'daumhostd-windows-x86_64.exe' : 'daumhostd-linux-x86_64';
 const otherAssetName = isWin ? 'daumhostd-linux-x86_64' : 'daumhostd-windows-x86_64.exe';
+
+// 1. Valid multi-platform release
 fs.copyFileSync(daemonBin, path.join(assetsDir, curAssetName));
 fs.writeFileSync(path.join(assetsDir, otherAssetName), Buffer.from('OTHER-PLATFORM-PLACEHOLDER'));
-
-// Build & verify signed release.json via scripts/release_manifest.mjs
 const releaseJsonPath = path.join(assetsDir, 'release.json');
 const checksumsPath = path.join(assetsDir, 'SHA256SUMS.txt');
+
 const buildRes = spawnSync(
   process.execPath,
   [
     path.join(rootDir, 'scripts', 'release_manifest.mjs'),
     'build',
     '--version',
-    '0.9.1',
+    nextValidVer,
     '--channel',
     'stable',
     '--assets-dir',
@@ -102,9 +114,8 @@ const buildRes = spawnSync(
   ],
   { env: { ...process.env, DAUMHOST_RELEASE_PRIVATE_KEY: privPem }, encoding: 'utf8' }
 );
-if (buildRes.status !== 0) {
-  throw new Error(`release_manifest build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
-}
+if (buildRes.status !== 0) throw new Error(`release_manifest build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+
 const verifyRes = spawnSync(
   process.execPath,
   [
@@ -117,28 +128,51 @@ const verifyRes = spawnSync(
   ],
   { env: { ...process.env, DAUMHOST_RELEASE_PUBLIC_KEY: pubPem }, encoding: 'utf8' }
 );
-if (verifyRes.status !== 0) {
-  throw new Error(`release_manifest verify failed:\n${verifyRes.stdout}\n${verifyRes.stderr}`);
-}
+if (verifyRes.status !== 0) throw new Error(`release_manifest verify failed:\n${verifyRes.stdout}\n${verifyRes.stderr}`);
 
 const releaseJsonText = fs.readFileSync(releaseJsonPath, 'utf8');
 const curAssetBytes = fs.readFileSync(path.join(assetsDir, curAssetName));
 const otherAssetBytes = fs.readFileSync(path.join(assetsDir, otherAssetName));
 
-// Build a second release (0.9.2) with a tampered signature to verify rejection
+// 2. Tampered signature release
 const tamperedEnvelope = JSON.parse(releaseJsonText);
 const tamperedManifestObj = JSON.parse(tamperedEnvelope.manifest);
-tamperedManifestObj.version = '0.9.2';
+tamperedManifestObj.version = tamperedVer;
 tamperedEnvelope.manifest = JSON.stringify(tamperedManifestObj);
-// Keep old signature -> invalid for 0.9.2
 const tamperedReleaseJsonText = JSON.stringify(tamperedEnvelope);
 
-let serveMode = 'valid'; // 'valid' | 'tampered'
+// 3. Validly signed CORRUPT native binary (real ELF/PE magic header, broken body -> real exec failure!)
+const corruptPayload = isWin
+  ? Buffer.concat([Buffer.from('MZ'), Buffer.alloc(128, 0xff)])
+  : Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.alloc(128, 0xff)]);
+fs.writeFileSync(path.join(corruptAssetsDir, curAssetName), corruptPayload);
+const corruptJsonPath = path.join(corruptAssetsDir, 'release.json');
+const buildCorrupt = spawnSync(
+  process.execPath,
+  [
+    path.join(rootDir, 'scripts', 'release_manifest.mjs'),
+    'build',
+    '--version',
+    corruptVer,
+    '--channel',
+    'stable',
+    '--assets-dir',
+    corruptAssetsDir,
+    '--out',
+    corruptJsonPath,
+  ],
+  { env: { ...process.env, DAUMHOST_RELEASE_PRIVATE_KEY: privPem }, encoding: 'utf8' }
+);
+if (buildCorrupt.status !== 0) throw new Error(`corrupt manifest build failed: ${buildCorrupt.stderr}`);
+const corruptReleaseJsonText = fs.readFileSync(corruptJsonPath, 'utf8');
+
+let serveMode = 'valid'; // 'valid' | 'tampered' | 'corrupt'
 let mockBase = '';
 const server = http.createServer((req, res) => {
   if (req.url?.startsWith('/repos/daum110715/daumhost/releases')) {
-    const tag = serveMode === 'tampered' ? 'v0.9.2' : 'v0.9.1';
-    const relJson = serveMode === 'tampered' ? tamperedReleaseJsonText : releaseJsonText;
+    const tag = serveMode === 'tampered' ? `v${tamperedVer}` : serveMode === 'corrupt' ? `v${corruptVer}` : `v${nextValidVer}`;
+    const relJson = serveMode === 'tampered' ? tamperedReleaseJsonText : serveMode === 'corrupt' ? corruptReleaseJsonText : releaseJsonText;
+    const binSize = serveMode === 'corrupt' ? corruptPayload.length : curAssetBytes.length;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(
       JSON.stringify([
@@ -152,7 +186,7 @@ const server = http.createServer((req, res) => {
           html_url: `${mockBase}/releases/${tag}`,
           assets: [
             { name: 'release.json', browser_download_url: `${mockBase}/dl/release.json`, size: relJson.length },
-            { name: curAssetName, browser_download_url: `${mockBase}/dl/${curAssetName}`, size: curAssetBytes.length },
+            { name: curAssetName, browser_download_url: `${mockBase}/dl/${curAssetName}`, size: binSize },
             { name: otherAssetName, browser_download_url: `${mockBase}/dl/${otherAssetName}`, size: otherAssetBytes.length },
           ],
         },
@@ -162,12 +196,12 @@ const server = http.createServer((req, res) => {
   }
   if (req.url === '/dl/release.json') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(serveMode === 'tampered' ? tamperedReleaseJsonText : releaseJsonText);
+    res.end(serveMode === 'tampered' ? tamperedReleaseJsonText : serveMode === 'corrupt' ? corruptReleaseJsonText : releaseJsonText);
     return;
   }
   if (req.url === `/dl/${curAssetName}`) {
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
-    res.end(curAssetBytes);
+    res.end(serveMode === 'corrupt' ? corruptPayload : curAssetBytes);
     return;
   }
   if (req.url === `/dl/${otherAssetName}`) {
@@ -235,13 +269,13 @@ async function getToken() {
 let proc = null;
 try {
   // 1. Check & apply real signed release -> verifies Ed25519 + SHA-256 + platform filter + real `--version` self-check
-  proc = startDaemon();
+  proc = startDaemon({ DAUMHOST_SUPERVISED: '1' });
   await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
   let token = await getToken();
 
   const check1 = await postJson(`http://127.0.0.1:${uiPort}/update/check`, undefined, { 'x-daumhost': '1' });
-  if (!check1.ok || check1.json?.update?.available?.version !== '0.9.1') {
-    throw new Error(`Expected 0.9.1 available, got: ${JSON.stringify(check1)}`);
+  if (!check1.ok || check1.json?.update?.available?.version !== nextValidVer) {
+    throw new Error(`Expected ${nextValidVer} available, got: ${JSON.stringify(check1)}`);
   }
 
   const apply1 = await postJson(`http://127.0.0.1:${uiPort}/update/apply`, undefined, {
@@ -252,7 +286,6 @@ try {
     throw new Error(`Expected real update apply to succeed, got: ${JSON.stringify(apply1)}`);
   }
 
-  // Verify installed binary is real and runs `--version`, AND other platform binary was NOT installed
   const installedBin = path.join(installDir, targetRelName);
   const verCheck = spawnSync(installedBin, ['--version'], { encoding: 'utf8' });
   if (verCheck.status !== 0) {
@@ -261,9 +294,26 @@ try {
   if (fs.existsSync(path.join(installDir, otherRelName))) {
     throw new Error(`Platform filter failed: ${otherRelName} should NOT have been installed on ${curPlatform}`);
   }
-  console.log(`[e2e_release_verify] 1. Verified signed release.json, platform filter (${curPlatform}), real binary install & --version check.`);
+  console.log(`[e2e_release_verify] 1. Verified signed release.json (v${nextValidVer}), platform filter (${curPlatform}), real binary install & --version check.`);
 
-  // 2. Verify manual rollback restores original marker
+  // 2. Verify supervised POST /update/restart exits cleanly with exit code 42 (desktop supervisor contract)
+  const exitCodePromise = new Promise((resolve) => proc.on('exit', (code) => resolve(code)));
+  const restartRes = await postJson(`http://127.0.0.1:${uiPort}/update/restart`, undefined, {
+    'x-daumhost': '1',
+    'x-shell-local': token,
+  });
+  const exitCode = await exitCodePromise;
+  proc = null;
+  if (!restartRes.ok || exitCode !== 42) {
+    throw new Error(`Expected supervised /update/restart to exit 42, got status=${restartRes.status} exitCode=${exitCode}`);
+  }
+  console.log('[e2e_release_verify] 2. Verified supervised /update/restart exits with code 42 for desktop supervisor respawn.');
+
+  // 3. Restart from installed binary, verify manual rollback restores original marker
+  proc = startDaemon();
+  await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
+  token = await getToken();
+
   const rb = await postJson(`http://127.0.0.1:${uiPort}/update/rollback`, undefined, {
     'x-daumhost': '1',
     'x-shell-local': token,
@@ -271,9 +321,9 @@ try {
   if (!rb.ok || !fs.readFileSync(installedBin).equals(originalMarker)) {
     throw new Error(`Rollback failed to restore original file: ${JSON.stringify(rb)}`);
   }
-  console.log('[e2e_release_verify] 2. Verified manual rollback restores prior version.');
+  console.log('[e2e_release_verify] 3. Verified manual rollback restores prior version.');
 
-  // 3. Verify tampered signature is strictly rejected (install_dir untouched)
+  // 4. Verify tampered signature is strictly rejected (install_dir untouched)
   serveMode = 'tampered';
   await postJson(`http://127.0.0.1:${uiPort}/update/check`, undefined, { 'x-daumhost': '1' });
   const applyTampered = await postJson(`http://127.0.0.1:${uiPort}/update/apply`, undefined, {
@@ -283,25 +333,19 @@ try {
   if (applyTampered.ok || !fs.readFileSync(installedBin).equals(originalMarker)) {
     throw new Error(`Tampered signature should have been rejected: ${JSON.stringify(applyTampered)}`);
   }
-  console.log('[e2e_release_verify] 3. Verified tampered Ed25519 signature is rejected without modifying install_dir.');
+  console.log('[e2e_release_verify] 4. Verified tampered Ed25519 signature is rejected without modifying install_dir.');
 
-  // 4. Restart with simulated post-install failure -> verify automatic rollback
-  proc.kill();
-  await new Promise((r) => setTimeout(r, 400));
-  serveMode = 'valid';
-  proc = startDaemon({ DAUMHOST_SIMULATE_UPDATE_FAIL: '1' });
-  await waitForHttp(`http://127.0.0.1:${uiPort}/state`);
-  token = await getToken();
-
+  // 5. Verify REAL corrupt native binary (no simulated failure flag!) triggers real exec failure & automatic rollback
+  serveMode = 'corrupt';
   await postJson(`http://127.0.0.1:${uiPort}/update/check`, undefined, { 'x-daumhost': '1' });
-  const applyFail = await postJson(`http://127.0.0.1:${uiPort}/update/apply`, undefined, {
+  const applyCorrupt = await postJson(`http://127.0.0.1:${uiPort}/update/apply`, undefined, {
     'x-daumhost': '1',
     'x-shell-local': token,
   });
-  if (!applyFail.json?.outcome?.rolled_back || !fs.readFileSync(installedBin).equals(originalMarker)) {
-    throw new Error(`Expected automatic rollback on self-check failure: ${JSON.stringify(applyFail)}`);
+  if (!applyCorrupt.json?.outcome?.rolled_back || !fs.readFileSync(installedBin).equals(originalMarker)) {
+    throw new Error(`Expected real corrupt binary to trigger automatic rollback: ${JSON.stringify(applyCorrupt)}`);
   }
-  console.log('[e2e_release_verify] 4. Verified automatic rollback restores prior binary on failed self-check.');
+  console.log('[e2e_release_verify] 5. Verified real corrupt native binary fails --version self-check and automatically rolls back.');
   console.log('[e2e_release_verify] ALL RELEASE VERIFICATION CHECKS PASSED.');
 } finally {
   if (proc) {

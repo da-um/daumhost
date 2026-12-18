@@ -87,8 +87,7 @@ func (s *DeviceSession) Close() {
 		close(s.closed)
 		_ = s.conn.Close()
 		s.pendMu.Lock()
-		for id, ps := range s.pending {
-			close(ps.chunkCh)
+		for id := range s.pending {
 			delete(s.pending, id)
 		}
 		s.pendMu.Unlock()
@@ -373,7 +372,11 @@ func (h *RelayHub) HandleRelayUpgrade(_ http.ResponseWriter, r *http.Request, co
 			ps := sess.pending[f.ReqID]
 			sess.pendMu.Unlock()
 			if ps != nil {
-				ps.chunkCh <- f
+				select {
+				case ps.chunkCh <- f:
+				case <-sess.closed:
+				case <-time.After(10 * time.Second):
+				}
 			}
 		case "http_req":
 			// Bidirectional Device -> Peer forwarding through the cloud relay
@@ -425,10 +428,18 @@ func (h *RelayHub) forwardPeerRequest(origin *DeviceSession, req Frame) {
 		return
 	}
 
-	for ev := range ps.chunkCh {
-		ev.ReqID = req.ReqID
-		_ = origin.Send(ev)
-		if ev.Type == "http_resp_end" {
+	for {
+		select {
+		case ev := <-ps.chunkCh:
+			ev.ReqID = req.ReqID
+			_ = origin.Send(ev)
+			if ev.Type == "http_resp_end" {
+				return
+			}
+		case <-target.closed:
+			_ = origin.Send(Frame{Type: "http_resp_end", ReqID: req.ReqID, Error: "target disconnected"})
+			return
+		case <-origin.closed:
 			return
 		}
 	}
@@ -522,9 +533,14 @@ func (h *RelayHub) proxyDeviceHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024*1024))
+	const maxProxyBody = 12 * 1024 * 1024
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxProxyBody+1))
 	if err != nil {
 		http.Error(w, `{"error":"failed reading request body"}`, http.StatusBadRequest)
+		return
+	}
+	if len(bodyBytes) > maxProxyBody {
+		http.Error(w, `{"error":"request body exceeds 12 MiB relay frame limit"}`, http.StatusRequestEntityTooLarge)
 		return
 	}
 

@@ -45,13 +45,22 @@ async fn main() {
     let ui_port = parse_u16_flag(&args, "--ui-port")
         .or_else(|| env_u16("DAUMHOST_UI_PORT"))
         .unwrap_or(DEFAULT_UI_PORT);
-    let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(delay_ms) = env_u64("DAUMHOST_RESTART_DELAY_MS") {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(5000))).await;
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| cwd.clone());
+    let root_dir = exe_dir.clone();
     let data_dir = parse_path_flag(&args, "--data-dir")
         .or_else(|| env_path("DAUMHOST_DATA_DIR"))
-        .unwrap_or_else(|| root_dir.join(".tools/remote"));
+        .unwrap_or_else(|| resolve_default_data_dir(&cwd));
     let web_dist = parse_path_flag(&args, "--web-dist")
         .or_else(|| env_path("DAUMHOST_WEB_DIST"))
-        .unwrap_or_else(|| root_dir.join("apps/web/dist"));
+        .unwrap_or_else(|| resolve_default_web_dist(&exe_dir, &cwd));
 
     let platform = Arc::new(NativePlatform::new());
     let app = DaemonApp::new(root_dir, data_dir, platform);
@@ -117,4 +126,50 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
+}
+
+fn env_u64(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|v| v.parse::<u64>().ok())
+}
+
+fn resolve_default_data_dir(cwd: &std::path::Path) -> PathBuf {
+    // Preserve repo-local dev directory when running inside a source checkout
+    if cwd.join("Cargo.toml").exists() || cwd.join(".tools").exists() {
+        return cwd.join(".tools/remote");
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("daumhost");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("daumhost");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join(".local/share/daumhost");
+            }
+        }
+    }
+    cwd.join(".tools/remote")
+}
+
+fn resolve_default_web_dist(exe_dir: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    let candidates = [
+        exe_dir.join("web"),
+        exe_dir.join("resources/web"),
+        cwd.join("apps/web/dist"),
+        exe_dir.join("../web"),
+    ];
+    for c in candidates {
+        if c.join("index.html").exists() {
+            return c;
+        }
+    }
+    cwd.join("apps/web/dist")
 }

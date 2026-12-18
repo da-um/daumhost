@@ -531,6 +531,17 @@ export function SettingsView({
                 下载并校验安装 ({state.update.available.version})
               </button>
             )}
+            {state.update.state === 'installed' && (
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  await onPost('/update/restart', undefined, true, '正在重启守护进程以应用新版本...');
+                  setTimeout(() => window.location.reload(), 1500);
+                }}
+              >
+                重启以应用新版本
+              </button>
+            )}
             {state.update.rollback_version && (
               <button
                 className="btn"
