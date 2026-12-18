@@ -11,3 +11,4 @@ ci-artifacts/
 release-private-key*
 release-staging/
 release-assets/
+apps/desktop/src-tauri/resources/

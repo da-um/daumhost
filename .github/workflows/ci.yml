@@ -80,9 +80,35 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build Tauri 2 desktop client
+      - name: Stage daemon and web assets for Tauri desktop bundle
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/resources/web
+          cp target/release/daumhostd.exe apps/desktop/src-tauri/resources/daumhostd.exe
+          cp -r apps/web/dist/* apps/desktop/src-tauri/resources/web/
+          node -e '
+            const fs = require("fs");
+            const p = "apps/desktop/src-tauri/tauri.conf.json";
+            const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+            cfg.bundle.resources = ["resources/**/*"];
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Build Tauri 2 desktop client (Linux)
+        if: runner.os == 'Linux'
         working-directory: apps/desktop/src-tauri
         run: cargo build --release
+
+      - name: Build Tauri 2 desktop client and Windows installers (NSIS + MSI)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install
+          npx tauri build --bundles nsis,msi
 
       - name: Run CLI + Daemon E2E regression tests
         run: node scripts/e2e_cli.mjs
@@ -184,16 +210,41 @@ jobs:
             Get-Process -Name "daumhostd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Collect build artifacts
+      - name: Collect installers, portable packages, and raw binaries
         shell: bash
         run: |
-          mkdir -p ci-artifacts/dist
+          set -euo pipefail
+          mkdir -p ci-artifacts/dist ci-artifacts/installers ci-portable/web
           EXT=""
           if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+
           cp "target/release/daumhostd${EXT}" ci-artifacts/dist/
           cp "bin/daumhost${EXT}" ci-artifacts/dist/
           cp "bin/daumhost-bridge${EXT}" ci-artifacts/dist/
           cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" ci-artifacts/dist/
+
+          cp "target/release/daumhostd${EXT}" ci-portable/
+          cp "bin/daumhost${EXT}" ci-portable/
+          cp "bin/daumhost-bridge${EXT}" ci-portable/
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" ci-portable/
+          cp -r apps/web/dist/* ci-portable/web/
+
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'ci-portable/*' -DestinationPath 'ci-artifacts/installers/daumhost-windows-x86_64-portable.zip' -Force"
+            find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp {} ci-artifacts/installers/ \;
+          else
+            tar -czf ci-artifacts/installers/daumhost-linux-x86_64-portable.tar.gz -C ci-portable .
+          fi
+          rm -rf ci-portable
+          ls -lh ci-artifacts/installers/
+
+      - name: Upload Windows installers & portable package (ready for direct trial)
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daumhost-windows-installer-and-portable
+          path: ci-artifacts/installers
+          retention-days: 14
 
       - name: Upload test screenshots, logs, and build artifacts
         if: always()
@@ -201,6 +252,7 @@ jobs:
         with:
           name: daumhost-${{ runner.os }}-artifacts
           path: |
+            ci-artifacts/installers
             ci-artifacts/screenshots
             ci-artifacts/logs
             ci-artifacts/dist
