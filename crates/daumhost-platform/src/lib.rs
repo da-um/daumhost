@@ -246,7 +246,7 @@ impl PlatformAdapter for NativePlatform {
         };
         tokio::pin!(sleep_fut);
 
-        let mut exit_code: Option<i32> = None;
+        let exit_code: Option<i32>;
 
         loop {
             tokio::select! {

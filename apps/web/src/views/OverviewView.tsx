@@ -82,18 +82,18 @@ export function OverviewView({
         <Sparkline
           label="CPU"
           values={state.machine.cpu}
-          detail={`${state.machine.cpu_name} (${state.machine.cores} 核)`}
+          detail={`${state.machine.cpuName} (${state.machine.cores} 核)`}
         />
         <Sparkline
           label="内存"
           values={state.machine.mem}
-          detail={`总计 ${formatBytes(state.machine.mem_total)}`}
+          detail={`总计 ${formatBytes(state.machine.memTotal)}`}
         />
         {state.machine.gpu && state.machine.gpu.length > 0 ? (
           <Sparkline
             label="GPU"
             values={state.machine.gpu}
-            detail={state.machine.gpu_name ?? undefined}
+            detail={state.machine.gpuName ?? undefined}
           />
         ) : (
           <div className="card" style={{ padding: '14px 16px', boxShadow: 'none' }}>
@@ -122,25 +122,27 @@ export function OverviewView({
             <thead>
               <tr>
                 <th>状态</th>
-                <th>工作区 / 预设</th>
+                <th>任务</th>
                 <th>开始时间</th>
-                <th>最新输出</th>
+                <th>进度</th>
               </tr>
             </thead>
             <tbody>
               {state.running.map((job) => (
                 <tr key={job.id}>
                   <td><span className="pill ok">运行中</span></td>
-                  <td className="mono">{job.workspace}/{job.preset}</td>
-                  <td className="muted">{formatTime(job.startedAt)}</td>
-                  <td className="mono muted">{job.lastLine || '执行中...'}</td>
+                  <td className="mono">{job.what}</td>
+                  <td className="muted">{formatTime(job.started)}</td>
+                  <td className="mono muted">
+                    {job.total ? `${job.n}/${job.total}` : '执行中...'}
+                  </td>
                 </tr>
               ))}
-              {state.queued.map((job) => (
+              {state.queued.map((job, idx) => (
                 <tr key={job.id}>
-                  <td><span className="pill warn">排队 #{job.position}</span></td>
-                  <td className="mono">{job.workspace}/{job.preset}</td>
-                  <td className="muted">{formatTime(job.queuedAt)}</td>
+                  <td><span className="pill warn">排队 #{idx + 1}</span></td>
+                  <td className="mono">{job.what}</td>
+                  <td className="muted">{formatTime(job.at)}</td>
                   <td className="muted">等待并发槽位</td>
                 </tr>
               ))}
@@ -172,13 +174,13 @@ export function OverviewView({
                 <tr key={job.id}>
                   <td>
                     <span className={`pill ${job.ok ? 'ok' : 'err'}`}>
-                      {job.ok ? '成功' : `失败 (${job.code})`}
+                      {job.ok ? '成功' : '失败'}
                     </span>
                   </td>
-                  <td className="mono">{job.workspace}/{job.preset}</td>
+                  <td className="mono">{job.what}</td>
                   <td className="muted">{formatDuration(job.ms)}</td>
-                  <td className="muted">{job.files} 个</td>
-                  <td className="muted">{formatTime(job.at)}</td>
+                  <td className="muted">{job.files.length} 个</td>
+                  <td className="muted">{formatTime(job.started)}</td>
                 </tr>
               ))}
             </tbody>

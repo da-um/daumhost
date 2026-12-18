@@ -5,3 +5,4 @@ target/
 bin/
 apps/web/dist/
 apps/desktop/src-tauri/target/
+ci-artifacts/

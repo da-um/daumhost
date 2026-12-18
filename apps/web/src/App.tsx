@@ -76,10 +76,10 @@ export function App() {
         const incoming: FeedLine[] = JSON.parse((ev as MessageEvent).data);
         setFeed((prev) => {
           const map = new Map<number, FeedLine>();
-          for (const item of prev) map.set(item.seq, item);
-          for (const item of incoming) map.set(item.seq, item);
+          for (const item of prev) map.set(item.n, item);
+          for (const item of incoming) map.set(item.n, item);
           return Array.from(map.values())
-            .sort((a, b) => a.seq - b.seq)
+            .sort((a, b) => a.n - b.n)
             .slice(-600);
         });
       } catch {

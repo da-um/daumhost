@@ -1,0 +1,179 @@
+name: Daumhost Cross-Platform CI
+
+on:
+  push:
+    branches: ["main", "refactor/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Linux desktop dependencies (WebKit2GTK + Xvfb + Screenshot)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb \
+            scrot
+
+      - name: Build & test Rust core and daemon
+        run: |
+          cargo test --workspace
+          cargo build --release -p daumhost-daemon
+
+      - name: Build & test Go server, CLI and bridge
+        shell: bash
+        run: |
+          mkdir -p bin
+          cd server
+          go test -v ./...
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          go build -o "../bin/daumhost${EXT}" ./cmd/daumhost
+          go build -o "../bin/daumhost-bridge${EXT}" ./cmd/daumhost-bridge
+
+      - name: Build Web client (React + TypeScript + Vite)
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri 2 desktop client
+        working-directory: apps/desktop/src-tauri
+        run: cargo build --release
+
+      - name: Run CLI + Daemon E2E regression tests
+        run: node scripts/e2e_cli.mjs
+
+      - name: Install Playwright Chromium for UI interaction tests
+        shell: bash
+        run: |
+          npm install --no-save playwright
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+
+      - name: Run UI interactive tests and capture screenshots
+        run: node scripts/e2e_ui.mjs
+
+      - name: Desktop shell startup smoke test (Linux / Xvfb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/logs ci-artifacts/screenshots /tmp/daumhost-desk-data
+          DAUMHOST_PORT=17720 DAUMHOST_UI_PORT=17820 DAUMHOST_DATA_DIR=/tmp/daumhost-desk-data \
+            ./target/release/daumhostd > ci-artifacts/logs/desktop-daemon-linux.log 2>&1 &
+          DAEMON_PID=$!
+          trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:17820/state >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            export DAUMHOST_UI_PORT=17820
+            ./apps/desktop/src-tauri/target/release/daumhost-desktop > ci-artifacts/logs/desktop-app-linux.log 2>&1 &
+            APP_PID=$!
+            sleep 6
+            kill -0 $APP_PID
+            scrot ci-artifacts/screenshots/06-desktop-linux.png || true
+            kill $APP_PID 2>/dev/null || true
+          '
+
+      - name: Desktop shell startup smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "ci-artifacts/logs","ci-artifacts/screenshots","$env:TEMP\daumhost-desk-data" | Out-Null
+          $env:DAUMHOST_PORT = "17720"
+          $env:DAUMHOST_UI_PORT = "17820"
+          $env:DAUMHOST_DATA_DIR = "$env:TEMP\daumhost-desk-data"
+
+          $daemon = Start-Process -FilePath ".\target\release\daumhostd.exe" -RedirectStandardOutput "ci-artifacts/logs/desktop-daemon-win.log" -RedirectStandardError "ci-artifacts/logs/desktop-daemon-win.err.log" -PassThru
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:17820/state" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) { break }
+              } catch {}
+              Start-Sleep -Milliseconds 250
+            }
+
+            $app = Start-Process -FilePath ".\apps\desktop\src-tauri\target\release\daumhost-desktop.exe" -PassThru
+            Start-Sleep -Seconds 6
+            if ($app.HasExited) {
+              throw "daumhost-desktop.exe exited prematurely with code $($app.ExitCode)"
+            }
+
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bmp.Save((Resolve-Path "ci-artifacts/screenshots").Path + "\06-desktop-windows.png")
+            $gfx.Dispose()
+            $bmp.Dispose()
+
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          } finally {
+            Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Collect build artifacts
+        shell: bash
+        run: |
+          mkdir -p ci-artifacts/dist
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          cp "target/release/daumhostd${EXT}" ci-artifacts/dist/
+          cp "bin/daumhost${EXT}" ci-artifacts/dist/
+          cp "bin/daumhost-bridge${EXT}" ci-artifacts/dist/
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" ci-artifacts/dist/
+
+      - name: Upload test screenshots, logs, and build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daumhost-${{ runner.os }}-artifacts
+          path: |
+            ci-artifacts/screenshots
+            ci-artifacts/logs
+            ci-artifacts/dist
+          retention-days: 14

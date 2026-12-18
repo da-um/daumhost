@@ -34,8 +34,8 @@ export function FeedView({ lines, logPath }: FeedViewProps) {
           <div className="muted">暂无日志记录。</div>
         ) : (
           visible.map((line) => (
-            <div className="feed-line" key={line.seq}>
-              <span className="muted">{formatTime(line.at)}</span>
+            <div className="feed-line" key={line.n}>
+              <span className="muted">{formatTime(line.t)}</span>
               <span style={{ color: 'var(--accent)' }}>[{line.kind}]</span>
               <span>{line.text}</span>
             </div>

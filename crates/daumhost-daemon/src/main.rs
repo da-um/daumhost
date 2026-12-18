@@ -35,12 +35,17 @@ async fn main() {
     let worker_only = args.first().map(|s| s.as_str()) == Some("worker");
     let worker_port = parse_u16_flag(&args, "--port")
         .or_else(|| parse_u16_flag(&args, "--worker-port"))
+        .or_else(|| env_u16("DAUMHOST_PORT"))
         .unwrap_or(DEFAULT_WORKER_PORT);
-    let ui_port = parse_u16_flag(&args, "--ui-port").unwrap_or(DEFAULT_UI_PORT);
+    let ui_port = parse_u16_flag(&args, "--ui-port")
+        .or_else(|| env_u16("DAUMHOST_UI_PORT"))
+        .unwrap_or(DEFAULT_UI_PORT);
     let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let data_dir = parse_path_flag(&args, "--data-dir")
+        .or_else(|| env_path("DAUMHOST_DATA_DIR"))
         .unwrap_or_else(|| root_dir.join(".tools/remote"));
     let web_dist = parse_path_flag(&args, "--web-dist")
+        .or_else(|| env_path("DAUMHOST_WEB_DIST"))
         .unwrap_or_else(|| root_dir.join("apps/web/dist"));
 
     let platform = Arc::new(NativePlatform::new());
@@ -95,4 +100,15 @@ fn parse_path_flag(args: &[String], flag: &str) -> Option<PathBuf> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| PathBuf::from(&w[1]))
+}
+
+fn env_u16(key: &str) -> Option<u16> {
+    std::env::var(key).ok().and_then(|v| v.parse::<u16>().ok())
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
 }

@@ -1,9 +1,17 @@
-import { formatBytes, formatDuration, formatTime } from '../api';
+import { formatDuration, formatTime } from '../api';
 import type { DaemonUiState } from '../types';
 
 interface GalleryViewProps {
   state: DaemonUiState;
   onReveal: (absPath: string, show: boolean) => void;
+}
+
+function fileKind(name: string): 'image' | 'video' | 'text' | 'other' {
+  const lower = name.toLowerCase();
+  if (/\.(png|jpe?g|gif|webp|svg|bmp)$/.test(lower)) return 'image';
+  if (/\.(mp4|webm|mov|mkv)$/.test(lower)) return 'video';
+  if (/\.(txt|md|json|log|csv|xml|yaml|yml)$/.test(lower)) return 'text';
+  return 'other';
 }
 
 export function GalleryView({ state, onReveal }: GalleryViewProps) {
@@ -32,36 +40,43 @@ export function GalleryView({ state, onReveal }: GalleryViewProps) {
             </div>
           </div>
           <div className="gallery-grid">
-            {group.files.map((file) => (
-              <div className="gallery-item" key={file.rel}>
-                {file.kind === 'image' ? (
-                  <a href={file.url} target="_blank" rel="noreferrer">
-                    <img className="gallery-thumb" src={file.url} alt={file.rel} loading="lazy" />
-                  </a>
-                ) : file.kind === 'video' ? (
-                  <video className="gallery-thumb" src={file.url} controls preload="metadata" />
-                ) : (
-                  <a className="gallery-thumb" href={file.url} target="_blank" rel="noreferrer">
-                    {file.kind === 'text' ? '文本预览' : '下载文件'}
-                  </a>
-                )}
-                <div className="gallery-meta">
-                  <div className="mono" title={file.rel} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {file.rel}
-                  </div>
-                  <div className="btn-row" style={{ justifyContent: 'space-between' }}>
-                    <span className="muted">{formatBytes(file.size)}</span>
-                    <button
-                      className="btn"
-                      style={{ padding: '3px 8px', fontSize: 12 }}
-                      onClick={() => onReveal(file.abs, true)}
+            {group.files.map((file) => {
+              const kind = fileKind(file.name);
+              const href = file.url || '#';
+              return (
+                <div className="gallery-item" key={file.path}>
+                  {kind === 'image' && file.url ? (
+                    <a href={href} target="_blank" rel="noreferrer">
+                      <img className="gallery-thumb" src={file.url} alt={file.name} loading="lazy" />
+                    </a>
+                  ) : kind === 'video' && file.url ? (
+                    <video className="gallery-thumb" src={file.url} controls preload="metadata" />
+                  ) : (
+                    <a className="gallery-thumb" href={href} target="_blank" rel="noreferrer">
+                      {kind === 'text' ? '文本预览' : '打开文件'}
+                    </a>
+                  )}
+                  <div className="gallery-meta">
+                    <div
+                      className="mono"
+                      title={file.name}
+                      style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                     >
-                      打开目录
-                    </button>
+                      {file.name}
+                    </div>
+                    <div className="btn-row" style={{ justifyContent: 'flex-end' }}>
+                      <button
+                        className="btn"
+                        style={{ padding: '3px 8px', fontSize: 12 }}
+                        onClick={() => onReveal(file.path, true)}
+                      >
+                        打开目录
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       ))}

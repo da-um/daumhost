@@ -60,9 +60,8 @@ fn main() {
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
 
-            TrayIconBuilder::new()
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+            let mut tray = TrayIconBuilder::new().menu(&menu).on_menu_event(|app, event| {
+                match event.id.as_ref() {
                     "open" => {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
@@ -80,8 +79,12 @@ fn main() {
                         app.exit(0);
                     }
                     _ => {}
-                })
-                .build(app)?;
+                }
+            });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            let _ = tray.build(app);
 
             if let Some(win) = app.get_webview_window("main") {
                 if let Ok(parsed) = ui_url.parse() {

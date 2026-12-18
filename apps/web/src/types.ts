@@ -54,33 +54,31 @@ export interface TunnelState {
   via?: boolean;
 }
 
-export interface RunningJob {
-  id: string;
-  workspace: string;
-  preset: string;
-  startedAt: number;
-  bytesIn?: number;
-  lastLine?: string;
+export interface ActiveJobView {
+  id: number;
+  kind: string;
+  what: string;
+  started: number;
+  n: number;
+  total?: number | null;
 }
 
-export interface QueuedJob {
-  id: string;
-  workspace: string;
-  preset: string;
-  queuedAt: number;
-  position: number;
-}
-
-export interface JobHistoryItem {
-  id: string;
-  workspace: string;
-  preset: string;
-  ok: boolean;
-  code: number;
-  ms: number;
+export interface QueuedJobView {
+  id: number;
+  kind: string;
+  what: string;
   at: number;
-  files: number;
-  error?: string | null;
+}
+
+export interface FinishedJobView {
+  id: number;
+  what: string;
+  started: number;
+  ms: number;
+  ok: boolean;
+  files: string[];
+  paths: string[];
+  tail: string;
 }
 
 export interface PendingShellApproval {
@@ -120,18 +118,16 @@ export interface MachineHistory {
   cpu: number[];
   mem: number[];
   gpu?: number[] | null;
-  cpu_name: string;
+  cpuName: string;
   cores: number;
-  mem_total: number;
-  gpu_name?: string | null;
+  memTotal: number;
+  gpuName?: string | null;
 }
 
 export interface ShelfFile {
-  rel: string;
-  url: string;
-  abs: string;
-  size: number;
-  kind: 'image' | 'video' | 'text' | 'other';
+  url?: string | null;
+  path: string;
+  name: string;
 }
 
 export interface ShelfGroup {
@@ -163,23 +159,24 @@ export interface SessionInfo {
 }
 
 export interface FeedLine {
-  seq: number;
-  at: number;
+  n: number;
+  t: number;
   kind: string;
   text: string;
+  job?: number;
 }
 
 export interface DaemonUiState {
   tunnel: TunnelState;
-  running: RunningJob[];
-  queued: QueuedJob[];
+  running: ActiveJobView[];
+  queued: QueuedJobView[];
   parallel: number;
   manage: {
     mode: 'off' | 'ask' | 'allow';
     pending: PendingManageApproval | null;
     behind: number;
   };
-  jobs: JobHistoryItem[];
+  jobs: FinishedJobView[];
   today: { done: number; failed: number };
   workerError: string | null;
   config: AppConfig;

@@ -131,7 +131,9 @@ pub struct RuntimeState {
 }
 
 pub struct DaemonApp {
+    #[allow(dead_code)]
     pub root_dir: PathBuf,
+    #[allow(dead_code)]
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub log_path: PathBuf,
