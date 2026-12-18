@@ -83,6 +83,12 @@ pub fn build_ui_router(app: Arc<DaemonApp>, web_dist: PathBuf) -> Router {
         .route("/rest-on", post(post_rest_on))
         .route("/rest-off", post(post_rest_off))
         .route("/reveal", post(post_reveal))
+        .route("/relay/ping", post(post_relay_ping))
+        .route("/relay/peers", post(post_relay_peers))
+        .route("/update/channel", post(post_update_channel))
+        .route("/update/check", post(post_update_check))
+        .route("/update/apply", post(post_update_apply))
+        .route("/update/rollback", post(post_update_rollback))
         .route("/quit", post(post_quit))
         .with_state(state)
 }
@@ -297,6 +303,9 @@ async fn post_reconnect(State(st): State<UiState>, headers: HeaderMap) -> Respon
     if let Some(ref sup) = *st.app.tunnel.lock().unwrap() {
         sup.reconnect();
     }
+    if let Some(ref rsup) = *st.app.relay.lock().unwrap() {
+        rsup.reconnect();
+    }
     st.app.note("tunnel", "手动重新连接");
     Json(st.app.ui_state_json()).into_response()
 }
@@ -338,7 +347,10 @@ async fn post_config(
     }
     if let Some(relay) = patch.relay {
         let mut rt = st.app.runtime.write().unwrap();
-        rt.config.relay = relay;
+        if rt.config.relay != relay {
+            need_reconnect = true;
+            rt.config.relay = relay;
+        }
         let _ = st.app.save_config_locked(&rt.config);
     }
     if let Some(ws) = patch.workspaces {
@@ -686,11 +698,112 @@ async fn post_quit(State(st): State<UiState>, headers: HeaderMap) -> Response {
     if let Some(ref sup) = *st.app.tunnel.lock().unwrap() {
         sup.stop();
     }
+    if let Some(ref rsup) = *st.app.relay.lock().unwrap() {
+        rsup.stop();
+    }
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         std::process::exit(0);
     });
     Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+
+async fn post_relay_ping(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, false) {
+        return c.into_response();
+    }
+    let sup = st.app.relay.lock().unwrap().clone();
+    let Some(sup) = sup else {
+        return err_400("relay supervisor not running");
+    };
+    match sup.ping_cloud().await {
+        Ok(server_at) => Json(serde_json::json!({ "ok": true, "server_at": server_at })).into_response(),
+        Err(e) => err_400(e),
+    }
+}
+
+async fn post_relay_peers(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, false) {
+        return c.into_response();
+    }
+    let sup = st.app.relay.lock().unwrap().clone();
+    let Some(sup) = sup else {
+        return err_400("relay supervisor not running");
+    };
+    match sup.fetch_peers().await {
+        Ok(peers) => Json(serde_json::json!({ "ok": true, "peers": peers })).into_response(),
+        Err(e) => err_400(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateChannelBody {
+    channel: String,
+}
+
+async fn post_update_channel(
+    State(st): State<UiState>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateChannelBody>,
+) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, false) {
+        return c.into_response();
+    }
+    let parsed = match daumhost_core::update::UpdateChannel::parse(&body.channel) {
+        Ok(ch) => ch,
+        Err(e) => return err_400(e),
+    };
+    {
+        let mut rt = st.app.runtime.write().unwrap();
+        rt.config.update_channel = parsed;
+        rt.update.available = None;
+        rt.update.state = "idle".into();
+        rt.update.message = format!("更新通道已切换为 {}", parsed.as_str());
+        let _ = st.app.save_config_locked(&rt.config);
+    }
+    st.app.note("update", &format!("更新通道：{}", parsed.as_str()));
+    Json(st.app.ui_state_json()).into_response()
+}
+
+async fn post_update_check(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, false) {
+        return c.into_response();
+    }
+    match st.app.check_for_updates().await {
+        Ok(_) => Json(st.app.ui_state_json()).into_response(),
+        Err(e) => err_400(e),
+    }
+}
+
+async fn post_update_apply(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, true) {
+        return c.into_response();
+    }
+    match st.app.apply_pending_update().await {
+        Ok(outcome) => Json(serde_json::json!({
+            "ok": !outcome.rolled_back,
+            "outcome": outcome,
+            "state": st.app.ui_state_json(),
+        }))
+        .into_response(),
+        Err(e) => err_400(e),
+    }
+}
+
+async fn post_update_rollback(State(st): State<UiState>, headers: HeaderMap) -> Response {
+    if let Err(c) = check_post_guard(&headers, &st.app, true) {
+        return c.into_response();
+    }
+    match st.app.rollback_update() {
+        Ok(ver) => Json(serde_json::json!({
+            "ok": true,
+            "version": ver,
+            "state": st.app.ui_state_json(),
+        }))
+        .into_response(),
+        Err(e) => err_400(e),
+    }
 }
 
 fn content_type_for(path: &Path) -> &'static str {

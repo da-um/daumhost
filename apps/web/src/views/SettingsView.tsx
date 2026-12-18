@@ -7,7 +7,7 @@ interface SettingsViewProps {
   state: DaemonUiState;
   tab: SettingsTab;
   onTabChange: (tab: SettingsTab) => void;
-  onSaveConnection: (ssh: { target: string; port: string; via: string }, relay: { enabled: boolean; url: string; token: string }) => Promise<void>;
+  onSaveConnection: (ssh: { target: string; port: string; via: string }, relay: { enabled: boolean; url: string; token: string; pair_token: string }) => Promise<void>;
   onSaveWorkspaces: (entries: WorkspaceEntry[]) => Promise<void>;
   onPost: (path: string, body?: unknown, sensitive?: boolean, okMsg?: string) => Promise<void>;
 }
@@ -34,6 +34,7 @@ export function SettingsView({
   const [relayEnabled, setRelayEnabled] = useState(state.config.relay.enabled);
   const [relayUrl, setRelayUrl] = useState(state.config.relay.url);
   const [relayToken, setRelayToken] = useState(state.config.relay.token);
+  const [relayPairToken, setRelayPairToken] = useState(state.config.relay.pair_token || '');
   const [wsDraft, setWsDraft] = useState<WorkspaceEntry[]>(state.config.workspaces);
   const [parallelVal, setParallelVal] = useState(state.parallel);
 
@@ -44,6 +45,7 @@ export function SettingsView({
     setRelayEnabled(state.config.relay.enabled);
     setRelayUrl(state.config.relay.url);
     setRelayToken(state.config.relay.token);
+    setRelayPairToken(state.config.relay.pair_token || '');
   }, [state.config.ssh, state.config.relay]);
 
   useEffect(() => {
@@ -122,12 +124,21 @@ export function SettingsView({
           </div>
 
           <h3 className="card-title" style={{ margin: '18px 0 12px' }}>
-            中继 / 未来传输扩展（Relay / Daumsg 预留）
+            双向安全中继连接（Ed25519 认证）
           </h3>
           <div className="switch-row">
             <div>
-              <div>启用中继传输配置</div>
-              <div className="muted">不绑定 SSH 的通用中继配置项，供未来 Daumsg 或多设备中继接入</div>
+              <div>启用云端中继双向连接</div>
+              <div className="muted">
+                状态：{state.relay?.status.state ?? 'off'}
+                {state.relay?.status.message ? ` · ${state.relay.status.message}` : ''}
+                {state.relay?.peers ? ` · 在线节点 ${state.relay.peers.length}` : ''}
+              </div>
+              {state.deviceFingerprint && (
+                <div className="muted mono" style={{ marginTop: 2 }}>
+                  本机 Ed25519 指纹：{state.deviceFingerprint}
+                </div>
+              )}
             </div>
             <input
               type="checkbox"
@@ -135,24 +146,34 @@ export function SettingsView({
               onChange={(e) => setRelayEnabled(e.target.checked)}
             />
           </div>
-          <div className="grid-2" style={{ marginTop: 10 }}>
+          <div className="grid-3" style={{ marginTop: 10 }}>
             <div className="field">
-              <label>中继地址</label>
+              <label>中继地址（如 http://cloud:7720）</label>
               <input
                 className="input mono"
                 value={relayUrl}
                 onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder="wss://relay.example.com/v2"
+                placeholder="http://your-cloud-host:7720"
               />
             </div>
             <div className="field">
-              <label>访问令牌</label>
+              <label>Bridge 通道令牌</label>
               <input
                 className="input mono"
                 type="password"
                 value={relayToken}
                 onChange={(e) => setRelayToken(e.target.value)}
-                placeholder="可选"
+                placeholder="BRIDGE_TOKEN (>=24 字符)"
+              />
+            </div>
+            <div className="field">
+              <label>首次配对令牌（可选）</label>
+              <input
+                className="input mono"
+                type="password"
+                value={relayPairToken}
+                onChange={(e) => setRelayPairToken(e.target.value)}
+                placeholder="RELAY_PAIR_TOKEN"
               />
             </div>
           </div>
@@ -163,11 +184,18 @@ export function SettingsView({
               onClick={() =>
                 onSaveConnection(
                   { target: sshTarget, port: sshPort, via: sshVia },
-                  { enabled: relayEnabled, url: relayUrl, token: relayToken }
+                  { enabled: relayEnabled, url: relayUrl, token: relayToken, pair_token: relayPairToken }
                 )
               }
             >
               保存连接设置
+            </button>
+            <button
+              className="btn"
+              disabled={state.relay?.status.state !== 'up'}
+              onClick={() => onPost('/relay/ping', undefined, false, '云端双向心跳正常')}
+            >
+              测试双向心跳
             </button>
           </div>
         </div>
@@ -465,9 +493,55 @@ export function SettingsView({
               </tr>
             </tbody>
           </table>
-          <div className="btn-row" style={{ marginTop: 16 }}>
+          <h4 className="card-title" style={{ marginTop: 18, marginBottom: 8 }}>
+            GitHub Releases 自动更新
+          </h4>
+          <div className="switch-row">
+            <div>
+              <div>更新通道</div>
+              <div className="muted">
+                状态：{state.update.state}
+                {state.update.message ? ` · ${state.update.message}` : ''}
+              </div>
+            </div>
+            <select
+              className="select"
+              style={{ width: 170 }}
+              value={state.updateChannel || 'stable'}
+              onChange={(e) =>
+                onPost('/update/channel', { channel: e.target.value }, false, '更新通道已切换')
+              }
+            >
+              <option value="stable">稳定版 (Stable)</option>
+              <option value="preview">预览版 (Preview)</option>
+            </select>
+          </div>
+          <div className="btn-row" style={{ marginTop: 12 }}>
+            <button
+              className="btn"
+              onClick={() => onPost('/update/check', undefined, false, '已完成更新检测')}
+            >
+              检查 GitHub 更新
+            </button>
+            {state.update.available && (
+              <button
+                className="btn primary"
+                onClick={() => onPost('/update/apply', undefined, true, '更新流程已执行')}
+              >
+                下载并校验安装 ({state.update.available.version})
+              </button>
+            )}
+            {state.update.rollback_version && (
+              <button
+                className="btn"
+                onClick={() => onPost('/update/rollback', undefined, true, '已回滚至上一版本')}
+              >
+                回滚至 {state.update.rollback_version}
+              </button>
+            )}
             <button
               className="btn danger"
+              style={{ marginLeft: 'auto' }}
               onClick={() => onPost('/quit', undefined, false, '守护进程正在退出')}
             >
               退出守护进程

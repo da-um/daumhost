@@ -10,6 +10,46 @@ export interface RelayConfig {
   enabled: boolean;
   url: string;
   token: string;
+  pair_token: string;
+}
+
+export interface RelayPeer {
+  device_id: string;
+  name: string;
+  platform: string;
+  role: string;
+  pubkey: string;
+  fingerprint: string;
+  online: boolean;
+  connected_at: number;
+}
+
+export interface RelayRuntime {
+  status: {
+    kind: string;
+    state: string;
+    endpoint?: string | null;
+    message?: string | null;
+  };
+  peers: RelayPeer[];
+}
+
+export interface UpdateCandidate {
+  version: string;
+  tag: string;
+  prerelease: boolean;
+  channel: 'stable' | 'preview';
+  published_at?: string | null;
+  html_url?: string | null;
+  notes: string;
+}
+
+export interface UpdateRuntimeState {
+  state: string;
+  at: number | null;
+  message: string;
+  available?: UpdateCandidate | null;
+  rollback_version?: string | null;
 }
 
 export interface WorkspaceEntry {
@@ -42,7 +82,9 @@ export interface AppConfig {
   theme: ThemeName;
   autostart: boolean;
   shortcut: boolean;
-  auto_update: boolean;
+  auto_update?: boolean;
+  autoUpdate?: boolean;
+  updateChannel?: 'stable' | 'preview';
   rest: boolean;
 }
 
@@ -196,11 +238,15 @@ export interface DaemonUiState {
   canShortcut: boolean;
   platform: string;
   deviceId: string;
+  devicePubKey?: string;
+  deviceFingerprint?: string;
+  relay?: RelayRuntime;
   devices: DeviceDescriptor[];
   sessions: SessionInfo[];
   machine: MachineHistory;
   shelf: ShelfGroup[];
-  update: { state: string; at: number | null; message: string };
+  update: UpdateRuntimeState;
+  updateChannel?: 'stable' | 'preview';
   version: { name: string; kind: string };
   autoUpdate: boolean;
   clipboard: { on: boolean; last: unknown; going: unknown; waiting: unknown };

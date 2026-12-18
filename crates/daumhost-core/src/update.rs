@@ -4,12 +4,47 @@ use base64::Engine;
 use ed25519_dalek::{pkcs8::DecodePublicKey, Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-pub const DEFAULT_UPDATE_SERVER: &str = "https://8.137.206.169/assets/daumhost/";
+pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+pub const DEFAULT_GITHUB_REPO: &str = "daum110715/daumhost";
 pub const RELEASE_FILE: &str = "release.json";
 pub const RELEASE_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAZIbkSxZl+TY3+xmBjhvyG0+1uOZ8R/8ePeMRd/56ZgY=\n-----END PUBLIC KEY-----\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    Preview,
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::Stable
+    }
+}
+
+impl UpdateChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub fn parse(s: &str) -> CoreResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stable" => Ok(Self::Stable),
+            "preview" | "prerelease" | "beta" => Ok(Self::Preview),
+            _ => Err(CoreError::InvalidInput(
+                "channel must be stable or preview".into(),
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedReleaseEnvelope {
@@ -21,6 +56,8 @@ pub struct SignedReleaseEnvelope {
 pub struct ReleaseFileEntry {
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub asset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,8 +65,146 @@ pub struct ReleaseManifest {
     pub name: String,
     pub version: String,
     #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
     pub published: Option<String>,
     pub files: BTreeMap<String, ReleaseFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCandidate {
+    pub version: String,
+    pub tag: String,
+    pub prerelease: bool,
+    pub channel: UpdateChannel,
+    pub published_at: Option<String>,
+    pub html_url: Option<String>,
+    pub notes: String,
+    pub manifest_url: String,
+    pub assets: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRollbackRecord {
+    pub from_version: String,
+    pub to_version: String,
+    pub backup_dir: String,
+    pub files: Vec<String>,
+    pub created_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateApplyOutcome {
+    pub version: String,
+    pub rolled_back: bool,
+    pub files_updated: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches('v');
+        let main_and_build = trimmed.split('+').next()?;
+        let mut split = main_and_build.splitn(2, '-');
+        let core = split.next()?;
+        let pre = split.next().filter(|s| !s.is_empty()).map(|s| s.to_string());
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        Some(Self {
+            major: parts[0].parse().ok()?,
+            minor: parts[1].parse().ok()?,
+            patch: parts[2].parse().ok()?,
+            pre,
+        })
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        self.pre.is_some()
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    for (pa, pb) in a_parts.iter().zip(b_parts.iter()) {
+        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => pa.cmp(pb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
+pub fn is_newer(a: &str, b: &str) -> bool {
+    match (SemVer::parse(a), SemVer::parse(b)) {
+        (Some(x), Some(y)) => x > y,
+        _ => false,
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
 }
 
 pub fn open_release(text: &str, pem_key: &str) -> CoreResult<ReleaseManifest> {
@@ -48,7 +223,7 @@ pub fn open_release(text: &str, pem_key: &str) -> CoreResult<ReleaseManifest> {
 
     let manifest: ReleaseManifest = serde_json::from_str(&outer.manifest)
         .map_err(|_| CoreError::InvalidInput("release: invalid manifest JSON".into()))?;
-    if manifest.name != "daumhost" || parse_semver(&manifest.version).is_none() {
+    if manifest.name != "daumhost" || SemVer::parse(&manifest.version).is_none() {
         return Err(CoreError::InvalidInput("release: not a daumhost release".into()));
     }
     for (path, f) in &manifest.files {
@@ -65,27 +240,311 @@ pub fn open_release(text: &str, pem_key: &str) -> CoreResult<ReleaseManifest> {
     Ok(manifest)
 }
 
-fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
-    let parts: Vec<&str> = v.split('.').collect();
-    if parts.len() != 3 {
-        return None;
+/// Select the newest eligible GitHub Release for the requested channel (`stable` vs `preview`).
+pub fn select_github_release(
+    releases: &[GitHubRelease],
+    current_version: &str,
+    channel: UpdateChannel,
+) -> Option<UpdateCandidate> {
+    let cur = SemVer::parse(current_version)?;
+    let mut best: Option<(SemVer, UpdateCandidate)> = None;
+
+    for rel in releases {
+        if rel.draft {
+            continue;
+        }
+        let Some(ver) = SemVer::parse(&rel.tag_name) else {
+            continue;
+        };
+        let is_pre = rel.prerelease || ver.is_prerelease();
+        if channel == UpdateChannel::Stable && is_pre {
+            continue;
+        }
+        if ver <= cur {
+            continue;
+        }
+        let manifest_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name == RELEASE_FILE || a.name == "daumhost-manifest.json")?;
+        let mut assets_map = BTreeMap::new();
+        for a in &rel.assets {
+            assets_map.insert(a.name.clone(), a.browser_download_url.clone());
+        }
+        let candidate = UpdateCandidate {
+            version: rel.tag_name.trim_start_matches('v').to_string(),
+            tag: rel.tag_name.clone(),
+            prerelease: is_pre,
+            channel: if is_pre {
+                UpdateChannel::Preview
+            } else {
+                UpdateChannel::Stable
+            },
+            published_at: rel.published_at.clone(),
+            html_url: rel.html_url.clone(),
+            notes: rel.body.clone().unwrap_or_default(),
+            manifest_url: manifest_asset.browser_download_url.clone(),
+            assets: assets_map,
+        };
+        if best.as_ref().map(|(bv, _)| &ver > bv).unwrap_or(true) {
+            best = Some((ver, candidate));
+        }
     }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
+    best.map(|(_, c)| c)
 }
 
-pub fn is_newer(a: &str, b: &str) -> bool {
-    match (parse_semver(a), parse_semver(b)) {
-        (Some(x), Some(y)) => x > y,
-        _ => false,
+pub async fn check_github_releases(
+    client: &reqwest::Client,
+    api_base: &str,
+    repo: &str,
+    current_version: &str,
+    channel: UpdateChannel,
+) -> CoreResult<Option<UpdateCandidate>> {
+    let url = format!(
+        "{}/repos/{}/releases?per_page=20",
+        api_base.trim_end_matches('/'),
+        repo.trim_matches('/')
+    );
+    let resp = client
+        .get(&url)
+        .header("User-Agent", format!("daumhost/{current_version}"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| CoreError::Internal(format!("GitHub Releases request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(CoreError::Internal(format!(
+            "GitHub Releases API returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let releases: Vec<GitHubRelease> = resp
+        .json()
+        .await
+        .map_err(|e| CoreError::Internal(format!("invalid GitHub Releases JSON: {e}")))?;
+    Ok(select_github_release(&releases, current_version, channel))
+}
+
+/// Download signed manifest & assets, verify Ed25519 signature + SHA-256, atomically apply with
+/// backup, run `self_check`, and automatically roll back on any install or verification failure.
+pub async fn apply_github_update<F>(
+    client: &reqwest::Client,
+    candidate: &UpdateCandidate,
+    install_dir: &Path,
+    data_dir: &Path,
+    current_version: &str,
+    pubkey_pem: &str,
+    self_check: F,
+) -> CoreResult<UpdateApplyOutcome>
+where
+    F: FnOnce(&Path, &ReleaseManifest) -> CoreResult<()>,
+{
+    // 1. Download and verify Ed25519-signed release manifest
+    let manifest_resp = client
+        .get(&candidate.manifest_url)
+        .header("User-Agent", format!("daumhost/{current_version}"))
+        .send()
+        .await
+        .map_err(|e| CoreError::Internal(format!("failed to download release manifest: {e}")))?;
+    if !manifest_resp.status().is_success() {
+        return Err(CoreError::Internal(format!(
+            "manifest download failed: HTTP {}",
+            manifest_resp.status().as_u16()
+        )));
+    }
+    let manifest_text = manifest_resp
+        .text()
+        .await
+        .map_err(|e| CoreError::Internal(format!("failed reading manifest body: {e}")))?;
+    let manifest = open_release(&manifest_text, pubkey_pem)?;
+    if manifest.version.trim_start_matches('v') != candidate.version.trim_start_matches('v') {
+        return Err(CoreError::Denied(format!(
+            "manifest version {} does not match GitHub release {}",
+            manifest.version, candidate.version
+        )));
+    }
+
+    // 2. Download all files to staging directory and verify exact size & SHA-256
+    let staging_dir = data_dir
+        .join("update-staging")
+        .join(manifest.version.replace('/', "_"));
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir)?;
+
+    for (rel_path, entry) in &manifest.files {
+        let asset_name = entry.asset.as_deref().unwrap_or(rel_path.as_str());
+        let download_url = candidate
+            .assets
+            .get(asset_name)
+            .or_else(|| candidate.assets.get(rel_path))
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("release asset missing for {rel_path} ({asset_name})"))
+            })?;
+        let resp = client
+            .get(download_url)
+            .header("User-Agent", format!("daumhost/{current_version}"))
+            .send()
+            .await
+            .map_err(|e| CoreError::Internal(format!("failed downloading {asset_name}: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Internal(format!(
+                "download {asset_name} failed: HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CoreError::Internal(format!("failed reading {asset_name}: {e}")))?;
+        if bytes.len() as u64 != entry.size {
+            return Err(CoreError::Denied(format!(
+                "size mismatch for {rel_path}: expected {}, got {}",
+                entry.size,
+                bytes.len()
+            )));
+        }
+        let got_hash = sha256_hex(&bytes);
+        if got_hash != entry.sha256 {
+            return Err(CoreError::Denied(format!(
+                "SHA-256 mismatch for {rel_path}: expected {}, got {got_hash}",
+                entry.sha256
+            )));
+        }
+        let staged_path = staging_dir.join(rel_path);
+        if let Some(parent) = staged_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&staged_path, &bytes)?;
+    }
+
+    // 3. Backup existing target files before modifying install_dir
+    let backup_dir = data_dir
+        .join("update-backup")
+        .join(format!("from-{}", current_version.replace('/', "_")));
+    let _ = fs::remove_dir_all(&backup_dir);
+    fs::create_dir_all(&backup_dir)?;
+
+    let mut backed_up = Vec::new();
+    let mut created_files = Vec::new();
+    for rel_path in manifest.files.keys() {
+        let target = install_dir.join(rel_path);
+        if target.exists() {
+            let bak = backup_dir.join(rel_path);
+            if let Some(parent) = bak.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&target, &bak)?;
+            backed_up.push(rel_path.clone());
+        } else {
+            created_files.push(rel_path.clone());
+        }
+    }
+
+    let record = UpdateRollbackRecord {
+        from_version: current_version.to_string(),
+        to_version: manifest.version.clone(),
+        backup_dir: backup_dir.to_string_lossy().to_string(),
+        files: backed_up.clone(),
+        created_files: created_files.clone(),
+    };
+    let record_path = data_dir.join("rollback.json");
+    fs::write(&record_path, serde_json::to_string_pretty(&record)?)?;
+
+    // 4. Apply staged files atomically; roll back automatically on error or failed self-check
+    let apply_result: CoreResult<()> = (|| {
+        for rel_path in manifest.files.keys() {
+            let src = staging_dir.join(rel_path);
+            let dst = install_dir.join(rel_path);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            replace_file_atomic(&src, &dst)?;
+        }
+        self_check(install_dir, &manifest)?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    match apply_result {
+        Ok(()) => Ok(UpdateApplyOutcome {
+            version: manifest.version.clone(),
+            rolled_back: false,
+            files_updated: manifest.files.keys().cloned().collect(),
+            message: format!("已更新至版本 {}", manifest.version),
+        }),
+        Err(err) => {
+            restore_backup(install_dir, &record)?;
+            Ok(UpdateApplyOutcome {
+                version: current_version.to_string(),
+                rolled_back: true,
+                files_updated: Vec::new(),
+                message: format!("安装校验失败（{err}），已自动回滚至 {current_version}"),
+            })
+        }
     }
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(Sha256::digest(data))
+pub fn rollback_last_update(install_dir: &Path, data_dir: &Path) -> CoreResult<String> {
+    let record_path = data_dir.join("rollback.json");
+    let raw = fs::read_to_string(&record_path)
+        .map_err(|_| CoreError::NotFound("没有可用的回滚备份".into()))?;
+    let record: UpdateRollbackRecord = serde_json::from_str(&raw)?;
+    restore_backup(install_dir, &record)?;
+    Ok(record.from_version)
+}
+
+pub fn has_rollback_backup(data_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(data_dir.join("rollback.json")).ok()?;
+    let record: UpdateRollbackRecord = serde_json::from_str(&raw).ok()?;
+    if Path::new(&record.backup_dir).exists() {
+        Some(record.from_version)
+    } else {
+        None
+    }
+}
+
+fn restore_backup(install_dir: &Path, record: &UpdateRollbackRecord) -> CoreResult<()> {
+    let backup_dir = PathBuf::from(&record.backup_dir);
+    for rel in &record.created_files {
+        let _ = fs::remove_file(install_dir.join(rel));
+    }
+    for rel in &record.files {
+        let bak = backup_dir.join(rel);
+        let dst = install_dir.join(rel);
+        if bak.exists() {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            replace_file_atomic(&bak, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
+    let tmp = dst.with_extension("new.tmp");
+    fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::metadata(dst) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+    }
+    if fs::rename(&tmp, dst).is_err() {
+        // Windows cannot overwrite a running executable in-place; move it aside first.
+        let old = dst.with_extension("old");
+        let _ = fs::remove_file(&old);
+        if dst.exists() {
+            fs::rename(dst, &old)?;
+        }
+        if let Err(e) = fs::rename(&tmp, dst) {
+            let _ = fs::rename(&old, dst);
+            let _ = fs::remove_file(&tmp);
+            return Err(CoreError::Io(e));
+        }
+    }
+    Ok(())
 }
 
 pub fn diff_release(
@@ -120,11 +579,224 @@ pub fn diff_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{routing::get, Json, Router};
+    use ed25519_dalek::{pkcs8::EncodePublicKey, Signer, SigningKey};
 
     #[test]
-    fn test_semver() {
-        assert!(is_newer("0.9.0", "0.8.14"));
-        assert!(!is_newer("0.8.14", "0.8.14"));
-        assert!(!is_newer("0.8.13", "0.8.14"));
+    fn test_semver_and_channel_filtering() {
+        assert!(is_newer("0.9.1", "0.9.0"));
+        assert!(is_newer("0.9.1", "0.9.1-rc.2"));
+        assert!(is_newer("0.9.1-rc.2", "0.9.1-rc.1"));
+        assert!(is_newer("0.9.1-rc.1", "0.9.1-beta.9"));
+        assert!(is_newer("0.9.1-alpha.1", "0.9.0"));
+        assert!(!is_newer("0.9.0", "0.9.0"));
+
+        let releases = vec![
+            GitHubRelease {
+                tag_name: "v0.9.2-rc.1".into(),
+                name: Some("Preview".into()),
+                body: Some("Preview notes".into()),
+                draft: false,
+                prerelease: true,
+                published_at: None,
+                html_url: None,
+                assets: vec![GitHubAsset {
+                    name: "release.json".into(),
+                    browser_download_url: "http://example/pre/release.json".into(),
+                    size: 10,
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v0.9.1".into(),
+                name: Some("Stable".into()),
+                body: Some("Stable notes".into()),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+                html_url: None,
+                assets: vec![GitHubAsset {
+                    name: "release.json".into(),
+                    browser_download_url: "http://example/stable/release.json".into(),
+                    size: 10,
+                }],
+            },
+        ];
+
+        let stable = select_github_release(&releases, "0.9.0", UpdateChannel::Stable).unwrap();
+        assert_eq!(stable.version, "0.9.1");
+        assert!(!stable.prerelease);
+
+        let preview = select_github_release(&releases, "0.9.0", UpdateChannel::Preview).unwrap();
+        assert_eq!(preview.version, "0.9.2-rc.1");
+        assert!(preview.prerelease);
+    }
+
+    #[tokio::test]
+    async fn test_github_update_sign_verify_install_and_rollback() {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_pem = signing_key
+            .verifying_key()
+            .to_public_key_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+            .unwrap();
+
+        let new_payload = b"daumhost-binary-v0.9.2-preview".to_vec();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "daumhostd.bin".into(),
+            ReleaseFileEntry {
+                sha256: sha256_hex(&new_payload),
+                size: new_payload.len() as u64,
+                asset: Some("daumhostd-linux.bin".into()),
+            },
+        );
+        let manifest = ReleaseManifest {
+            name: "daumhost".into(),
+            version: "0.9.2-rc.1".into(),
+            channel: Some("preview".into()),
+            published: None,
+            files,
+        };
+        let manifest_str = serde_json::to_string(&manifest).unwrap();
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(signing_key.sign(manifest_str.as_bytes()).to_bytes());
+        let envelope = serde_json::to_string(&SignedReleaseEnvelope {
+            manifest: manifest_str,
+            signature: sig_b64,
+        })
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let rel_json = vec![GitHubRelease {
+            tag_name: "v0.9.2-rc.1".into(),
+            name: Some("Preview 0.9.2-rc.1".into()),
+            body: Some("Preview build".into()),
+            draft: false,
+            prerelease: true,
+            published_at: Some("2026-12-18T12:00:00Z".into()),
+            html_url: Some(format!("{base}/release")),
+            assets: vec![
+                GitHubAsset {
+                    name: "release.json".into(),
+                    browser_download_url: format!("{base}/dl/release.json"),
+                    size: envelope.len() as u64,
+                },
+                GitHubAsset {
+                    name: "daumhostd-linux.bin".into(),
+                    browser_download_url: format!("{base}/dl/daumhostd-linux.bin"),
+                    size: new_payload.len() as u64,
+                },
+            ],
+        }];
+
+        let env_clone = envelope.clone();
+        let payload_clone = new_payload.clone();
+        let app = Router::new()
+            .route(
+                "/repos/daum110715/daumhost/releases",
+                get(move || {
+                    let r = rel_json.clone();
+                    async move { Json(r) }
+                }),
+            )
+            .route(
+                "/dl/release.json",
+                get(move || {
+                    let e = env_clone.clone();
+                    async move { e }
+                }),
+            )
+            .route(
+                "/dl/daumhostd-linux.bin",
+                get(move || {
+                    let p = payload_clone.clone();
+                    async move { p }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        // Stable channel must skip prerelease
+        let none_stable = check_github_releases(
+            &client,
+            &base,
+            "daum110715/daumhost",
+            "0.9.0",
+            UpdateChannel::Stable,
+        )
+        .await
+        .unwrap();
+        assert!(none_stable.is_none());
+
+        // Preview channel picks v0.9.2-rc.1
+        let cand = check_github_releases(
+            &client,
+            &base,
+            "daum110715/daumhost",
+            "0.9.0",
+            UpdateChannel::Preview,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cand.version, "0.9.2-rc.1");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(install_dir.join("daumhostd.bin"), b"old-v0.9.0").unwrap();
+
+        // 1. Failing self-check must automatically roll back to old-v0.9.0
+        let rollback_out = apply_github_update(
+            &client,
+            &cand,
+            &install_dir,
+            &data_dir,
+            "0.9.0",
+            &pub_pem,
+            |_dir, _m| Err(CoreError::Internal("simulated startup crash".into())),
+        )
+        .await
+        .unwrap();
+        assert!(rollback_out.rolled_back);
+        assert_eq!(
+            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            b"old-v0.9.0"
+        );
+
+        // 2. Passing self-check installs cleanly and supports manual rollback
+        let ok_out = apply_github_update(
+            &client,
+            &cand,
+            &install_dir,
+            &data_dir,
+            "0.9.0",
+            &pub_pem,
+            |dir, _m| {
+                assert_eq!(fs::read(dir.join("daumhostd.bin")).unwrap(), new_payload);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!ok_out.rolled_back);
+        assert_eq!(ok_out.version, "0.9.2-rc.1");
+        assert_eq!(
+            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            new_payload
+        );
+
+        let reverted = rollback_last_update(&install_dir, &data_dir).unwrap();
+        assert_eq!(reverted, "0.9.0");
+        assert_eq!(
+            fs::read(install_dir.join("daumhostd.bin")).unwrap(),
+            b"old-v0.9.0"
+        );
     }
 }

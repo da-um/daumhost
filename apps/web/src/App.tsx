@@ -112,8 +112,12 @@ export function App() {
   ) => {
     try {
       const next = await postAction<DaemonUiState>(path, body, sensitive);
-      if (next && typeof next === 'object' && 'config' in next) {
-        setState(next);
+      if (next && typeof next === 'object') {
+        if ('config' in next) {
+          setState(next);
+        } else if ('state' in next && (next as Record<string, unknown>).state) {
+          setState((next as unknown as { state: DaemonUiState }).state);
+        }
       }
       if (okMsg) notify(okMsg);
     } catch (err) {

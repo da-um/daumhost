@@ -20,6 +20,11 @@ async fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")) {
+        println!("daumhostd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     if args.first().map(|s| s.as_str()) == Some("via") {
         let Some(url) = args.get(1) else {
             eprintln!("usage: daumhostd via http://<host>/<token>");
@@ -62,6 +67,7 @@ async fn main() {
 
     app.start_telemetry_loop();
     app.start_tunnel(worker_port);
+    app.start_relay(worker_port);
     app.note(
         "daumhost",
         &format!("daumhostd 已启动，任务服务 127.0.0.1:{worker_port}，窗口地址 http://127.0.0.1:{ui_port}"),

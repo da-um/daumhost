@@ -6,7 +6,8 @@ use daumhost_core::approval::{
     ApprovalQueue, ManagePendingItem, OpenedFolders, ShellPendingItem,
 };
 use daumhost_core::config::{AppConfig, ManageMode, ShellRule, WorkspaceEntry};
-use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceRegistry, DeviceRole};
+use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
+use daumhost_core::update::{apply_github_update, check_github_releases, has_rollback_backup, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO, RELEASE_PUBLIC_KEY};
 use daumhost_core::error::{CoreError, CoreResult};
 use daumhost_core::protocol::{
     BrowseReply, BrowseRequest, ClipSetReply, ClipSetRequest, HelloResponse, JobReply, JobRequest,
@@ -21,6 +22,7 @@ use daumhost_core::workspace::{
     resolve_workspaces, uploadable, within_path,
 };
 use daumhost_platform::{PlatformAdapter, TelemetrySnapshot};
+use daumhost_transport::relay::{RelayEvent, RelayPeer, RelaySupervisor, TransportStatus};
 use daumhost_transport::ssh_tunnel::{SshTunnelSupervisor, TunnelEvent, TunnelState};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -114,6 +116,15 @@ pub struct ShelfGroup {
     pub files: Vec<ShelfFile>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRuntimeState {
+    pub state: String,
+    pub at: Option<i64>,
+    pub message: String,
+    pub available: Option<UpdateCandidate>,
+    pub rollback_version: Option<String>,
+}
+
 pub struct RuntimeState {
     pub config: AppConfig,
     pub feed_seq: u64,
@@ -128,6 +139,7 @@ pub struct RuntimeState {
     pub shelf: Vec<ShelfGroup>,
     pub worker_error: Option<String>,
     pub quitting: bool,
+    pub update: UpdateRuntimeState,
 }
 
 pub struct DaemonApp {
@@ -142,6 +154,7 @@ pub struct DaemonApp {
     pub shell_token: String,
     pub boot_id: String,
     pub device_id: DeviceId,
+    pub identity: DeviceIdentity,
     pub admin: bool,
     pub platform: Arc<dyn PlatformAdapter>,
     pub scheduler: JobScheduler,
@@ -151,6 +164,7 @@ pub struct DaemonApp {
     pub manage_approvals: Arc<ApprovalQueue<ManagePendingItem, String>>,
     pub opened_folders: OpenedFolders,
     pub tunnel: Mutex<Option<SshTunnelSupervisor>>,
+    pub relay: Mutex<Option<RelaySupervisor>>,
     pub runtime: RwLock<RuntimeState>,
     pub sse_tx: broadcast::Sender<String>,
 }
@@ -181,6 +195,9 @@ impl DaemonApp {
             }
         };
 
+        let identity = DeviceIdentity::load_or_generate(&data_dir.join("device_key.json"))
+            .unwrap_or_else(|_| DeviceIdentity::generate());
+        let rollback_version = has_rollback_backup(&data_dir);
         let admin = platform.is_administrator();
         let initial_sample = platform.sample_telemetry();
         let scheduler = JobScheduler::new(config.normalized_parallel());
@@ -212,6 +229,7 @@ impl DaemonApp {
             shell_token: uuid::Uuid::new_v4().simple().to_string(),
             boot_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
             device_id,
+            identity,
             admin,
             platform,
             scheduler,
@@ -221,6 +239,7 @@ impl DaemonApp {
             manage_approvals: Arc::new(ApprovalQueue::new(8, Duration::from_secs(300))),
             opened_folders: OpenedFolders::new(),
             tunnel: Mutex::new(None),
+            relay: Mutex::new(None),
             runtime: RwLock::new(RuntimeState {
                 config,
                 feed_seq: 0,
@@ -244,6 +263,13 @@ impl DaemonApp {
                 shelf: Vec::new(),
                 worker_error: None,
                 quitting: false,
+                update: UpdateRuntimeState {
+                    state: "idle".into(),
+                    at: None,
+                    message: String::new(),
+                    available: None,
+                    rollback_version,
+                },
             }),
             sse_tx,
         });
@@ -270,6 +296,224 @@ impl DaemonApp {
                 }
             }
         });
+    }
+
+
+    pub fn start_relay(self: &Arc<Self>, worker_port: u16) {
+        let (relay_cfg, paused) = {
+            let rt = self.runtime.read().unwrap();
+            (rt.config.relay.clone(), rt.config.paused)
+        };
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let sup = RelaySupervisor::spawn(
+            worker_port,
+            self.device_id.0.clone(),
+            hostname_fallback(),
+            self.platform.platform_id().into(),
+            self.identity.clone(),
+            relay_cfg,
+            paused,
+            ev_tx,
+        );
+        *self.relay.lock().unwrap() = Some(sup);
+
+        let app = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    RelayEvent::StateChanged(_) | RelayEvent::PeersUpdated(_) => app.broadcast_state(),
+                    RelayEvent::Log { kind, text } => app.note(&kind, &text),
+                }
+            }
+        });
+    }
+
+    pub fn relay_status(&self) -> TransportStatus {
+        self.relay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.status())
+            .unwrap_or(TransportStatus {
+                kind: "relay".into(),
+                state: "off".into(),
+                endpoint: None,
+                message: None,
+            })
+    }
+
+    pub fn relay_peers(&self) -> Vec<RelayPeer> {
+        self.relay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.peers())
+            .unwrap_or_default()
+    }
+
+    pub async fn check_for_updates(&self) -> CoreResult<Option<UpdateCandidate>> {
+        let (channel, repo) = {
+            let mut rt = self.runtime.write().unwrap();
+            rt.update.state = "checking".into();
+            rt.update.at = Some(now_ms());
+            rt.update.message = "正在检查 GitHub Releases 更新...".into();
+            (
+                rt.config.update_channel,
+                rt.config
+                    .update_repo
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string()),
+            )
+        };
+        self.broadcast_state();
+
+        let api_base = std::env::var("DAUMHOST_UPDATE_API_BASE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_API.to_string());
+        let client = reqwest::Client::new();
+        let current_ver = env!("CARGO_PKG_VERSION");
+
+        match check_github_releases(&client, &api_base, &repo, current_ver, channel).await {
+            Ok(Some(cand)) => {
+                let msg = format!(
+                    "发现新版本 {}（{}）",
+                    cand.version,
+                    if cand.prerelease { "预览版" } else { "稳定版" }
+                );
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = "available".into();
+                    rt.update.at = Some(now_ms());
+                    rt.update.message = msg.clone();
+                    rt.update.available = Some(cand.clone());
+                }
+                self.note("update", &msg);
+                Ok(Some(cand))
+            }
+            Ok(None) => {
+                let msg = format!("当前已是最新{} ({current_ver})", if channel == daumhost_core::update::UpdateChannel::Preview { "预览版" } else { "稳定版" });
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = "latest".into();
+                    rt.update.at = Some(now_ms());
+                    rt.update.message = msg.clone();
+                    rt.update.available = None;
+                }
+                self.note("update", &msg);
+                Ok(None)
+            }
+            Err(e) => {
+                let msg = format!("检查更新失败：{e}");
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = "error".into();
+                    rt.update.at = Some(now_ms());
+                    rt.update.message = msg.clone();
+                }
+                self.note("update", &msg);
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn apply_pending_update(&self) -> CoreResult<UpdateApplyOutcome> {
+        let candidate = {
+            let rt = self.runtime.read().unwrap();
+            rt.update.available.clone()
+        }
+        .ok_or_else(|| CoreError::InvalidInput("请先检查更新并确认有可用版本".into()))?;
+
+        {
+            let mut rt = self.runtime.write().unwrap();
+            rt.update.state = "installing".into();
+            rt.update.at = Some(now_ms());
+            rt.update.message = format!("正在下载并校验版本 {}...", candidate.version);
+        }
+        self.broadcast_state();
+
+        let pubkey = std::env::var("DAUMHOST_UPDATE_PUBKEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| RELEASE_PUBLIC_KEY.to_string());
+        let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root_dir.clone());
+        let client = reqwest::Client::new();
+        let current_ver = env!("CARGO_PKG_VERSION");
+
+        let outcome = apply_github_update(
+            &client,
+            &candidate,
+            &install_dir,
+            &self.data_dir,
+            current_ver,
+            &pubkey,
+            |dir, manifest| {
+                // Verify all manifest files exist and are non-empty after atomic swap
+                for rel in manifest.files.keys() {
+                    let p = dir.join(rel);
+                    if !p.exists() {
+                        return Err(CoreError::Internal(format!("installed file missing: {rel}")));
+                    }
+                }
+                if std::env::var("DAUMHOST_SIMULATE_UPDATE_FAIL").ok().as_deref() == Some("1") {
+                    return Err(CoreError::Internal("simulated post-install verification failure".into()));
+                }
+                Ok(())
+            },
+        )
+        .await;
+
+        match outcome {
+            Ok(res) => {
+                let rb = has_rollback_backup(&self.data_dir);
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = if res.rolled_back { "rolled_back" } else { "installed" }.into();
+                    rt.update.at = Some(now_ms());
+                    rt.update.message = res.message.clone();
+                    rt.update.rollback_version = rb;
+                    if !res.rolled_back {
+                        rt.update.available = None;
+                    }
+                }
+                self.note("update", &res.message);
+                Ok(res)
+            }
+            Err(e) => {
+                let msg = format!("更新失败：{e}");
+                {
+                    let mut rt = self.runtime.write().unwrap();
+                    rt.update.state = "error".into();
+                    rt.update.at = Some(now_ms());
+                    rt.update.message = msg.clone();
+                }
+                self.note("update", &msg);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn rollback_update(&self) -> CoreResult<String> {
+        let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root_dir.clone());
+        let from_ver = rollback_last_update(&install_dir, &self.data_dir)?;
+        let msg = format!("已手动回滚至版本 {from_ver}");
+        {
+            let mut rt = self.runtime.write().unwrap();
+            rt.update.state = "rolled_back".into();
+            rt.update.at = Some(now_ms());
+            rt.update.message = msg.clone();
+        }
+        self.note("update", &msg);
+        Ok(from_ver)
     }
 
     pub fn start_telemetry_loop(self: &Arc<Self>) {
@@ -481,11 +725,18 @@ impl DaemonApp {
             "canShortcut": cfg!(windows),
             "platform": platform_id,
             "deviceId": self.device_id.0,
+            "devicePubKey": self.identity.pubkey_hex,
+            "deviceFingerprint": self.identity.fingerprint,
+            "relay": {
+                "status": self.relay_status(),
+                "peers": self.relay_peers(),
+            },
             "devices": self.devices.list(),
             "sessions": self.sessions.active(),
             "machine": rt.machine,
             "shelf": rt.shelf,
-            "update": { "state": "idle", "at": null, "message": "" },
+            "update": rt.update,
+            "updateChannel": rt.config.update_channel.as_str(),
             "version": { "name": env!("CARGO_PKG_VERSION"), "kind": "rust-daemon" },
             "autoUpdate": rt.config.auto_update,
             "clipboard": { "on": rt.config.clipboard, "last": null, "going": null, "waiting": null },
@@ -543,12 +794,15 @@ impl DaemonApp {
     }
 
     pub fn sync_tunnel_from_config(&self) {
-        let (ssh, paused) = {
+        let (ssh, relay, paused) = {
             let rt = self.runtime.read().unwrap();
-            (rt.config.ssh.clone(), rt.config.paused)
+            (rt.config.ssh.clone(), rt.config.relay.clone(), rt.config.paused)
         };
         if let Some(ref sup) = *self.tunnel.lock().unwrap() {
             sup.update(ssh, paused);
+        }
+        if let Some(ref rsup) = *self.relay.lock().unwrap() {
+            rsup.reconfigure(relay, paused);
         }
     }
 }

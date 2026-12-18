@@ -1,4 +1,5 @@
 use crate::error::{CoreError, CoreResult};
+use crate::update::UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,8 +15,8 @@ pub struct SshConfig {
     pub via: String,
 }
 
-/// Optional relay/transport configuration for non-SSH future transports (Go relay, Daumsg).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// Bidirectional relay transport configuration (reuses daumhost-bridge Upgrade: daumhost-relay).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct RelayConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -23,6 +24,8 @@ pub struct RelayConfig {
     pub url: String,
     #[serde(default)]
     pub token: String,
+    #[serde(default)]
+    pub pair_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +128,10 @@ pub struct AppConfig {
     pub shortcut: bool,
     #[serde(default = "default_true", rename = "autoUpdate")]
     pub auto_update: bool,
+    #[serde(default, rename = "updateChannel")]
+    pub update_channel: UpdateChannel,
+    #[serde(default, rename = "updateRepo")]
+    pub update_repo: Option<String>,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default, rename = "updateServer")]
@@ -150,6 +157,8 @@ impl Default for AppConfig {
             autostart: true,
             shortcut: true,
             auto_update: true,
+            update_channel: UpdateChannel::Stable,
+            update_repo: None,
             theme: "plum".to_string(),
             update_server: None,
             env: BTreeMap::new(),

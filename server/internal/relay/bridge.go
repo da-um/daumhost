@@ -12,19 +12,23 @@ import (
 	"time"
 )
 
-// UpgradeHandler allows registering additional upgrade protocols (e.g. future Daumsg/relay streams)
+// UpgradeHandler allows registering additional upgrade protocols (e.g. `daumhost-relay` or future Daumsg streams)
 // alongside the default `daumhost-ssh` bridge without modifying the core HTTP listener.
 type UpgradeHandler func(w http.ResponseWriter, r *http.Request, conn net.Conn)
 
 type BridgeConfig struct {
-	Token      string
-	ListenAddr string
-	SSHAddr    string
+	Token              string
+	ListenAddr         string
+	SSHAddr            string
+	PairToken          string
+	AuthorizedKeysFile string
+	AuthorizedKeys     []string
 }
 
 type BridgeServer struct {
 	cfg      BridgeConfig
 	wantPath []byte
+	hub      *RelayHub
 	mu       sync.RWMutex
 	handlers map[string]UpgradeHandler
 }
@@ -39,13 +43,20 @@ func NewBridgeServer(cfg BridgeConfig) (*BridgeServer, error) {
 	if cfg.SSHAddr == "" {
 		cfg.SSHAddr = "127.0.0.1:22"
 	}
+	hub := NewRelayHub(cfg.Token, cfg.PairToken, cfg.AuthorizedKeysFile, cfg.AuthorizedKeys)
 	b := &BridgeServer{
 		cfg:      cfg,
 		wantPath: []byte("/" + cfg.Token),
+		hub:      hub,
 		handlers: make(map[string]UpgradeHandler),
 	}
 	b.RegisterUpgrade("daumhost-ssh", b.handleSSHUpgrade)
+	b.RegisterUpgrade("daumhost-relay", hub.HandleRelayUpgrade)
 	return b, nil
+}
+
+func (b *BridgeServer) Hub() *RelayHub {
+	return b.hub
 }
 
 func (b *BridgeServer) RegisterUpgrade(proto string, h UpgradeHandler) {
@@ -63,6 +74,11 @@ func (b *BridgeServer) allowedPath(path string) bool {
 }
 
 func (b *BridgeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/relay/") {
+		b.hub.ServeRelayHTTP(w, r)
+		return
+	}
+
 	from := r.Header.Get("X-Forwarded-For")
 	if from == "" {
 		from = r.RemoteAddr
@@ -149,6 +165,6 @@ func (b *BridgeServer) ListenAndServe() error {
 	if err != nil {
 		return err
 	}
-	log.Printf("bridge: %s -> sshd on %s", b.cfg.ListenAddr, b.cfg.SSHAddr)
+	log.Printf("bridge+relay: %s (ssh -> %s, relay -> /relay/*)", b.cfg.ListenAddr, b.cfg.SSHAddr)
 	return http.Serve(ln, b)
 }

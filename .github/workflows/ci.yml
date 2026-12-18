@@ -77,6 +77,9 @@ jobs:
       - name: Run CLI + Daemon E2E regression tests
         run: node scripts/e2e_cli.mjs
 
+      - name: Run Bidirectional Relay Auth & GitHub Auto-Update E2E tests
+        run: node scripts/e2e_relay_and_update.mjs
+
       - name: Install Playwright Chromium for UI interaction tests
         shell: bash
         run: |
