@@ -7,7 +7,7 @@ use daumhost_core::approval::{
 };
 use daumhost_core::config::{AppConfig, ManageMode, ShellRule, WorkspaceEntry};
 use daumhost_core::device::{DeviceDescriptor, DeviceId, DeviceIdentity, DeviceRegistry, DeviceRole};
-use daumhost_core::update::{apply_github_update, check_github_releases, has_rollback_backup, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO, RELEASE_PUBLIC_KEY};
+use daumhost_core::update::{apply_github_update, check_github_releases, has_rollback_backup, rollback_last_update, UpdateApplyOutcome, UpdateCandidate, DEFAULT_GITHUB_API, DEFAULT_GITHUB_REPO};
 use daumhost_core::error::{CoreError, CoreResult};
 use daumhost_core::protocol::{
     BrowseReply, BrowseRequest, ClipSetReply, ClipSetRequest, HelloResponse, JobReply, JobRequest,
@@ -436,7 +436,7 @@ impl DaemonApp {
         let pubkey = std::env::var("DAUMHOST_UPDATE_PUBKEY")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| RELEASE_PUBLIC_KEY.to_string());
+            .unwrap_or_else(|| daumhost_core::update::default_release_public_key().to_string());
         let install_dir = std::env::var("DAUMHOST_UPDATE_INSTALL_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -453,11 +453,39 @@ impl DaemonApp {
             current_ver,
             &pubkey,
             |dir, manifest| {
-                // Verify all manifest files exist and are non-empty after atomic swap
-                for rel in manifest.files.keys() {
+                let target_platform = daumhost_core::update::current_target_platform();
+                let selected = daumhost_core::update::select_manifest_files(manifest, &target_platform);
+                for (rel, entry) in selected {
                     let p = dir.join(rel);
-                    if !p.exists() {
-                        return Err(CoreError::Internal(format!("installed file missing: {rel}")));
+                    let meta = fs::metadata(&p).map_err(|_| {
+                        CoreError::Internal(format!("installed file missing: {rel}"))
+                    })?;
+                    if meta.len() == 0 {
+                        return Err(CoreError::Internal(format!("installed file empty: {rel}")));
+                    }
+                    // If the updated file is a native daumhostd binary, verify `--version` executes cleanly
+                    let is_daemon_bin = rel == "daumhostd" || rel == "daumhostd.exe";
+                    if entry.executable && is_daemon_bin {
+                        let header = fs::read(&p).ok().map(|b| b.into_iter().take(4).collect::<Vec<u8>>());
+                        let is_native = match header.as_deref() {
+                            Some([0x7f, b'E', b'L', b'F']) => cfg!(unix),
+                            Some([b'M', b'Z', ..]) => cfg!(windows),
+                            _ => false,
+                        };
+                        if is_native {
+                            let out = std::process::Command::new(&p)
+                                .arg("--version")
+                                .output()
+                                .map_err(|e| {
+                                    CoreError::Internal(format!("failed executing updated {rel}: {e}"))
+                                })?;
+                            if !out.status.success() {
+                                return Err(CoreError::Internal(format!(
+                                    "updated {rel} --version exited with {:?}",
+                                    out.status.code()
+                                )));
+                            }
+                        }
                     }
                 }
                 if std::env::var("DAUMHOST_SIMULATE_UPDATE_FAIL").ok().as_deref() == Some("1") {

@@ -14,6 +14,37 @@ pub const DEFAULT_GITHUB_REPO: &str = "daum110715/daumhost";
 pub const RELEASE_FILE: &str = "release.json";
 pub const RELEASE_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAZIbkSxZl+TY3+xmBjhvyG0+1uOZ8R/8ePeMRd/56ZgY=\n-----END PUBLIC KEY-----\n";
 
+/// Returns the compile-time injected Ed25519 release public key (`DAUMHOST_RELEASE_PUBLIC_KEY`),
+/// falling back to the built-in `RELEASE_PUBLIC_KEY`.
+pub fn default_release_public_key() -> &'static str {
+    match option_env!("DAUMHOST_RELEASE_PUBLIC_KEY") {
+        Some(k) if !k.trim().is_empty() => k,
+        _ => RELEASE_PUBLIC_KEY,
+    }
+}
+
+/// Returns the canonical platform identifier for update filtering (e.g., `windows-x86_64`, `linux-x86_64`).
+/// Overridable via `DAUMHOST_UPDATE_PLATFORM` for testing.
+pub fn current_target_platform() -> String {
+    if let Ok(over) = std::env::var("DAUMHOST_UPDATE_PLATFORM") {
+        if !over.trim().is_empty() {
+            return over.trim().to_ascii_lowercase();
+        }
+    }
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "linux" => "linux",
+        "macos" => "macos",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
@@ -58,6 +89,26 @@ pub struct ReleaseFileEntry {
     pub size: u64,
     #[serde(default)]
     pub asset: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub executable: bool,
+}
+
+/// Select manifest entries applicable to `platform` (entries without `platform` apply to all platforms).
+pub fn select_manifest_files<'a>(
+    manifest: &'a ReleaseManifest,
+    platform: &str,
+) -> Vec<(&'a String, &'a ReleaseFileEntry)> {
+    manifest
+        .files
+        .iter()
+        .filter(|(_, entry)| match entry.platform.as_deref() {
+            None => true,
+            Some(p) if p.trim().is_empty() => true,
+            Some(p) => p.eq_ignore_ascii_case(platform),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,19 +415,27 @@ where
         )));
     }
 
-    // 2. Download all files to staging directory and verify exact size & SHA-256
+    // 2. Filter manifest entries for current platform, download to staging, and verify exact size & SHA-256
+    let target_platform = current_target_platform();
+    let target_files = select_manifest_files(&manifest, &target_platform);
+    if target_files.is_empty() {
+        return Err(CoreError::NotFound(format!(
+            "release manifest contains no files for platform {target_platform}"
+        )));
+    }
+
     let staging_dir = data_dir
         .join("update-staging")
         .join(manifest.version.replace('/', "_"));
     let _ = fs::remove_dir_all(&staging_dir);
     fs::create_dir_all(&staging_dir)?;
 
-    for (rel_path, entry) in &manifest.files {
+    for (rel_path, entry) in &target_files {
         let asset_name = entry.asset.as_deref().unwrap_or(rel_path.as_str());
         let download_url = candidate
             .assets
             .get(asset_name)
-            .or_else(|| candidate.assets.get(rel_path))
+            .or_else(|| candidate.assets.get(*rel_path))
             .ok_or_else(|| {
                 CoreError::NotFound(format!("release asset missing for {rel_path} ({asset_name})"))
             })?;
@@ -415,6 +474,11 @@ where
             fs::create_dir_all(parent)?;
         }
         fs::write(&staged_path, &bytes)?;
+        #[cfg(unix)]
+        if entry.executable {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755));
+        }
     }
 
     // 3. Backup existing target files before modifying install_dir
@@ -426,7 +490,7 @@ where
 
     let mut backed_up = Vec::new();
     let mut created_files = Vec::new();
-    for rel_path in manifest.files.keys() {
+    for (rel_path, _) in &target_files {
         let target = install_dir.join(rel_path);
         if target.exists() {
             let bak = backup_dir.join(rel_path);
@@ -434,9 +498,9 @@ where
                 fs::create_dir_all(parent)?;
             }
             fs::copy(&target, &bak)?;
-            backed_up.push(rel_path.clone());
+            backed_up.push((*rel_path).clone());
         } else {
-            created_files.push(rel_path.clone());
+            created_files.push((*rel_path).clone());
         }
     }
 
@@ -452,13 +516,18 @@ where
 
     // 4. Apply staged files atomically; roll back automatically on error or failed self-check
     let apply_result: CoreResult<()> = (|| {
-        for rel_path in manifest.files.keys() {
+        for (rel_path, entry) in &target_files {
             let src = staging_dir.join(rel_path);
             let dst = install_dir.join(rel_path);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
             replace_file_atomic(&src, &dst)?;
+            #[cfg(unix)]
+            if entry.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+            }
         }
         self_check(install_dir, &manifest)?;
         Ok(())
@@ -470,7 +539,7 @@ where
         Ok(()) => Ok(UpdateApplyOutcome {
             version: manifest.version.clone(),
             rolled_back: false,
-            files_updated: manifest.files.keys().cloned().collect(),
+            files_updated: target_files.iter().map(|(p, _)| (*p).clone()).collect(),
             message: format!("已更新至版本 {}", manifest.version),
         }),
         Err(err) => {
@@ -583,6 +652,58 @@ mod tests {
     use ed25519_dalek::{pkcs8::EncodePublicKey, Signer, SigningKey};
 
     #[test]
+    fn test_platform_manifest_filtering() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "daumhostd.exe".into(),
+            ReleaseFileEntry {
+                sha256: "a".repeat(64),
+                size: 10,
+                asset: Some("daumhostd-windows-x86_64.exe".into()),
+                platform: Some("windows-x86_64".into()),
+                executable: true,
+            },
+        );
+        files.insert(
+            "daumhostd".into(),
+            ReleaseFileEntry {
+                sha256: "b".repeat(64),
+                size: 12,
+                asset: Some("daumhostd-linux-x86_64".into()),
+                platform: Some("linux-x86_64".into()),
+                executable: true,
+            },
+        );
+        files.insert(
+            "README.txt".into(),
+            ReleaseFileEntry {
+                sha256: "c".repeat(64),
+                size: 5,
+                asset: Some("README.txt".into()),
+                platform: None,
+                executable: false,
+            },
+        );
+        let manifest = ReleaseManifest {
+            name: "daumhost".into(),
+            version: "0.9.1".into(),
+            channel: Some("stable".into()),
+            published: None,
+            files,
+        };
+        let linux_files: Vec<&str> = select_manifest_files(&manifest, "linux-x86_64")
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(linux_files, vec!["README.txt", "daumhostd"]);
+        let win_files: Vec<&str> = select_manifest_files(&manifest, "windows-x86_64")
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(win_files, vec!["README.txt", "daumhostd.exe"]);
+    }
+
+    #[test]
     fn test_semver_and_channel_filtering() {
         assert!(is_newer("0.9.1", "0.9.0"));
         assert!(is_newer("0.9.1", "0.9.1-rc.2"));
@@ -647,6 +768,8 @@ mod tests {
                 sha256: sha256_hex(&new_payload),
                 size: new_payload.len() as u64,
                 asset: Some("daumhostd-linux.bin".into()),
+                platform: None,
+                executable: false,
             },
         );
         let manifest = ReleaseManifest {

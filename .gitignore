@@ -6,3 +6,8 @@ bin/
 apps/web/dist/
 apps/desktop/src-tauri/target/
 ci-artifacts/
+*.pem
+*.key
+release-private-key*
+release-staging/
+release-assets/

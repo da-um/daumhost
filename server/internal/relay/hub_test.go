@@ -15,6 +15,15 @@ import (
 	"testing"
 )
 
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
 func dialRelayUpgrade(t *testing.T, addr, token string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
@@ -39,7 +48,7 @@ func dialRelayUpgrade(t *testing.T, addr, token string) net.Conn {
 			break
 		}
 	}
-	return conn
+	return &bufferedConn{Conn: conn, r: br}
 }
 
 func TestRelayEd25519AuthPairingAndBidirectionalProxy(t *testing.T) {

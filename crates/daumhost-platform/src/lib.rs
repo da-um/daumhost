@@ -281,8 +281,10 @@ impl PlatformAdapter for NativePlatform {
             }
         }
 
-        // Drain any remaining buffered output
-        while let Ok(chunk) = log_rx.try_recv() {
+        // Drain all remaining stdout/stderr until reader tasks reach EOF
+        // (capped at 2s in case a detached grandchild inherited stdio pipes).
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(chunk)) = tokio::time::timeout_at(drain_deadline, log_rx.recv()).await {
             append_tail(&mut log, &chunk);
             let _ = output.send(chunk);
         }

@@ -1,0 +1,338 @@
+name: Daumhost Automated Release
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (auto detects from Cargo.toml & existing tags)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - stable
+          - preview
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daumhost-release-main
+  cancel-in-progress: false
+
+jobs:
+  # 1. Hard quality gate: ALL cross-platform builds & tests MUST pass before any release is built or published
+  verify:
+    name: Mandatory Cross-Platform Test Gate
+    uses: ./.github/workflows/ci.yml
+
+  # 2. Resolve semantic version, channel (stable vs preview), and verify signing secret is configured
+  prepare-release:
+    name: Prepare Version & Signing Check
+    needs: [verify]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify signing secret is configured
+        shell: bash
+        env:
+          DAUMHOST_RELEASE_PRIVATE_KEY: ${{ secrets.DAUMHOST_RELEASE_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${DAUMHOST_RELEASE_PRIVATE_KEY}" ]]; then
+            echo "::error::GitHub Secret DAUMHOST_RELEASE_PRIVATE_KEY is not configured. Generate an Ed25519 key via 'node scripts/release_manifest.mjs keygen' and add the private key to repository Secrets."
+            exit 1
+          fi
+
+      - name: Resolve release version and channel
+        id: resolve
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'auto' }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          BASE_VER=$(node -e '
+            const fs = require("fs");
+            const txt = fs.readFileSync("Cargo.toml", "utf8");
+            const m = txt.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);
+            if (!m) { console.error("Could not parse workspace version from Cargo.toml"); process.exit(1); }
+            process.stdout.write(m[1]);
+          ')
+
+          TAG_EXISTS="false"
+          if git ls-remote --exit-code --tags origin "refs/tags/v${BASE_VER}" >/dev/null 2>&1; then
+            TAG_EXISTS="true"
+          fi
+
+          # Compute SemVer-correct version:
+          # - If v<BASE_VER> does not exist yet and channel != preview: publish v<BASE_VER> (stable unless BASE_VER itself has a prerelease suffix)
+          # - If v<BASE_VER> already exists (e.g. PR merged to main without bumping Cargo.toml) or channel == preview:
+          #   bump patch and append -preview.<run_number> so SemVer is strictly newer than BASE_VER and older than next stable patch
+          if [[ "${INPUT_CHANNEL}" == "preview" || ( "${INPUT_CHANNEL}" == "auto" && "${TAG_EXISTS}" == "true" ) ]]; then
+            NEXT_VER=$(node -e '
+              const base = process.argv[1].split("-")[0];
+              const [maj, min, pat] = base.split(".").map(Number);
+              process.stdout.write(`${maj}.${min}.${pat + 1}-preview.${process.argv[2]}`);
+            ' "${BASE_VER}" "${RUN_NUMBER}")
+            CHANNEL="preview"
+            PRERELEASE="true"
+          elif [[ "${BASE_VER}" == *-* ]]; then
+            NEXT_VER="${BASE_VER}"
+            CHANNEL="preview"
+            PRERELEASE="true"
+          else
+            NEXT_VER="${BASE_VER}"
+            CHANNEL="stable"
+            PRERELEASE="false"
+          fi
+
+          echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=v${NEXT_VER}, channel=${CHANNEL}, prerelease=${PRERELEASE} (Cargo.toml=${BASE_VER}, tag_exists=${TAG_EXISTS})"
+
+  # 3. Build cross-platform installers, portable bundles, and signed-key-embedded binaries
+  build-packages:
+    name: Build Release Packages (${{ matrix.platform }})
+    needs: [verify, prepare-release]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            dpkg \
+            fakeroot \
+            file
+
+      - name: Derive Ed25519 release public key in-memory for compile-time embedding
+        shell: bash
+        env:
+          DAUMHOST_RELEASE_PRIVATE_KEY: ${{ secrets.DAUMHOST_RELEASE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          PUBKEY=$(node scripts/release_manifest.mjs pubkey)
+          {
+            echo "DAUMHOST_RELEASE_PUBLIC_KEY<<EOF_PUBKEY"
+            echo "${PUBKEY}"
+            echo "EOF_PUBKEY"
+          } >> "$GITHUB_ENV"
+
+      - name: Sync version for release packaging
+        shell: bash
+        env:
+          REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.REL_VERSION;
+            const patchJson = (p) => {
+              const obj = JSON.parse(fs.readFileSync(p, "utf8"));
+              obj.version = ver;
+              fs.writeFileSync(p, JSON.stringify(obj, null, 2) + "\n");
+            };
+            patchJson("apps/desktop/src-tauri/tauri.conf.json");
+            patchJson("apps/desktop/package.json");
+            patchJson("apps/web/package.json");
+            for (const p of ["Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"]) {
+              const txt = fs.readFileSync(p, "utf8").replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
+              fs.writeFileSync(p, txt);
+            }
+          '
+
+      - name: Build Rust daemon with embedded release public key
+        run: cargo build --release -p daumhost-daemon
+
+      - name: Build Go CLI and relay bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          cd server
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          go build -trimpath -ldflags="-s -w" -o "../bin/daumhost${EXT}" ./cmd/daumhost
+          go build -trimpath -ldflags="-s -w" -o "../bin/daumhost-bridge${EXT}" ./cmd/daumhost-bridge
+
+      - name: Build Web client
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri 2 desktop installers and binary
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          npm install
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            npx tauri build --bundles nsis,msi
+          else
+            npx tauri build --bundles deb,appimage || npx tauri build --bundles deb
+          fi
+
+      - name: Stage release binaries, portable archive, and installers
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-staging portable/web
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+
+          # Platform binaries (referenced by signed release.json for in-place auto-update)
+          cp "target/release/daumhostd${EXT}" "release-staging/daumhostd-${PLATFORM}${EXT}"
+          cp "bin/daumhost${EXT}" "release-staging/daumhost-${PLATFORM}${EXT}"
+          cp "bin/daumhost-bridge${EXT}" "release-staging/daumhost-bridge-${PLATFORM}${EXT}"
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" "release-staging/daumhost-desktop-${PLATFORM}${EXT}"
+
+          # Portable archive containing all executables + web UI
+          cp "target/release/daumhostd${EXT}" portable/
+          cp "bin/daumhost${EXT}" portable/
+          cp "bin/daumhost-bridge${EXT}" portable/
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" portable/
+          cp -r apps/web/dist/* portable/web/
+
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'portable/*' -DestinationPath 'release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.zip' -Force"
+            find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp {} release-staging/ \;
+          else
+            tar -czf "release-staging/daumhost-v${REL_VERSION}-${PLATFORM}.tar.gz" -C portable .
+            find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp {} release-staging/ \;
+          fi
+
+          ls -lh release-staging/
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-staging/
+          retention-days: 7
+
+  # 4. Generate & sign release.json, verify signatures + auto-update rollback E2E, then publish GitHub Release
+  sign-and-publish:
+    name: Sign Manifest, Verify & Publish GitHub Release
+    needs: [prepare-release, build-packages]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download all platform release packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build Web dist for release E2E verification
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Generate and sign release.json & SHA256SUMS.txt
+        shell: bash
+        env:
+          DAUMHOST_RELEASE_PRIVATE_KEY: ${{ secrets.DAUMHOST_RELEASE_PRIVATE_KEY }}
+          REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+          REL_CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          node scripts/release_manifest.mjs build \
+            --version "${REL_VERSION}" \
+            --channel "${REL_CHANNEL}" \
+            --assets-dir release-assets \
+            --out release-assets/release.json \
+            --checksums release-assets/SHA256SUMS.txt
+
+          node scripts/release_manifest.mjs verify \
+            --manifest release-assets/release.json \
+            --assets-dir release-assets
+
+      - name: Verify compiled binary accepts signed manifest and rolls back on failure
+        shell: bash
+        env:
+          DAUMHOST_RELEASE_PRIVATE_KEY: ${{ secrets.DAUMHOST_RELEASE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          chmod +x release-assets/daumhostd-linux-x86_64
+          node scripts/e2e_release_verify.mjs \
+            --daemon release-assets/daumhostd-linux-x86_64 \
+            --use-compiled-pubkey true
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ needs.prepare-release.outputs.tag }}
+          REL_VERSION: ${{ needs.prepare-release.outputs.version }}
+          REL_CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          REL_PRERELEASE: ${{ needs.prepare-release.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "${REL_PRERELEASE}" == "true" ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          else
+            EXTRA_FLAGS+=(--latest)
+          fi
+
+          gh release create "${REL_TAG}" release-assets/* \
+            --title "Daumhost ${REL_TAG} (${REL_CHANNEL})" \
+            --generate-notes \
+            --notes-start-tag "$(git describe --tags --abbrev=0 2>/dev/null || echo '')" \
+            "${EXTRA_FLAGS[@]}"

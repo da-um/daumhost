@@ -1,14 +1,15 @@
 name: Daumhost Cross-Platform CI
 
 on:
-  push:
-    branches: ["main", "refactor/**"]
   pull_request:
+  push:
+    branches: ["refactor/**"]
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-verify:
@@ -22,6 +23,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Guard against committed private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git grep -nE 'BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY' -- ':!.github/workflows/*' ':!docs/*' ':!scripts/release_manifest.mjs'; then
+            echo "::error::Private key material detected in repository! Store signing keys strictly in GitHub Secrets."
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -79,6 +89,9 @@ jobs:
 
       - name: Run Bidirectional Relay Auth & GitHub Auto-Update E2E tests
         run: node scripts/e2e_relay_and_update.mjs
+
+      - name: Run Signed Release Manifest & Rollback E2E verification
+        run: node scripts/e2e_release_verify.mjs
 
       - name: Install Playwright Chromium for UI interaction tests
         shell: bash
