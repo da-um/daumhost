@@ -1,3 +1,7 @@
 node_modules/
 .tools/
 *.log
+target/
+bin/
+apps/web/dist/
+apps/desktop/src-tauri/target/

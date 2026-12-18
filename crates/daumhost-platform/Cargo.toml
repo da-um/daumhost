@@ -1,0 +1,12 @@
+[package]
+name = "daumhost-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+daumhost-core = { path = "../daumhost-core" }
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true
