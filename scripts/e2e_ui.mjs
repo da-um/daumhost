@@ -160,9 +160,16 @@ try {
   // Enable workspace management & shell via UI Access tab
   await page.getByRole('button', { name: '权限与安全' }).click();
   await page.locator('select.select').selectOption('allow');
+  await page.waitForFunction(
+    () => document.querySelector('select.select')?.value === 'allow',
+    { timeout: 5000 }
+  );
   const shellCheckbox = page.locator('.switch-row').first().locator('input[type="checkbox"]');
-  await shellCheckbox.check();
-  await sleep(300);
+  await shellCheckbox.click();
+  await page.waitForFunction(
+    () => document.querySelector('.switch-row input[type="checkbox"]')?.checked === true,
+    { timeout: 5000 }
+  );
   log('Enabled workspace management and shell from UI Access tab.');
 
   // Run workspace add + preset job via Go CLI
