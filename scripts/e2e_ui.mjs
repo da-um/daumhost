@@ -147,7 +147,7 @@ try {
   log('Verified Pause/Resume UI controls.');
 
   // Switch theme in Settings -> Machine
-  await page.getByRole('button', { name: /设置/ }).click();
+  await page.locator('button.nav-btn', { hasText: '设置' }).click();
   await page.getByRole('button', { name: '本机与外观' }).click();
   await page.getByRole('button', { name: '米白 (Cream)' }).click();
   await page.waitForFunction(
@@ -190,13 +190,13 @@ try {
   log('Verified live Shell approval via UI button.');
 
   // Verify Gallery view shows collected output
-  await page.getByRole('button', { name: /产出文件/ }).click();
+  await page.locator('button.nav-btn', { hasText: '产出文件' }).click();
   await page.getByText('result.txt').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '04-gallery.png'), fullPage: true });
   log('Captured 04-gallery.png');
 
   // Verify Live Feed view
-  await page.getByRole('button', { name: /实时日志/ }).click();
+  await page.locator('button.nav-btn', { hasText: '实时日志' }).click();
   await page.getByText('daumhostd 已启动').waitFor({ timeout: 10_000 });
   await page.screenshot({ path: path.join(shotsDir, '05-feed.png'), fullPage: true });
   log('Captured 05-feed.png');
