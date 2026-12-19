@@ -1,0 +1,284 @@
+name: Daumhost Cross-Platform CI
+
+on:
+  pull_request:
+  push:
+    branches: ["refactor/**"]
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.DAUMHOST_LINUX_RUNNER == 'colab' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "x64", "colab-cpu"]') || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against committed private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git grep -nE 'BEGIN (OPENSSH |RSA |EC |DSA )?PRIVATE KEY' -- ':!.github/workflows/*' ':!docs/*' ':!scripts/release_manifest.mjs'; then
+            echo "::error::Private key material detected in repository! Store signing keys strictly in GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies and build artifacts (workspace & Tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          prefix-key: "v1-ci"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install Linux desktop dependencies (WebKit2GTK + Xvfb + Screenshot)
+        if: runner.os == 'Linux'
+        run: |
+          MISSING=()
+          for pkg in libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb scrot; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              MISSING+=("$pkg")
+            fi
+          done
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            SUDO=""
+            if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            ${SUDO} apt-get update
+            ${SUDO} apt-get install -y "${MISSING[@]}"
+          else
+            echo "All Linux desktop dependencies already installed (cache hit on persistent runner)."
+          fi
+
+      - name: Build & test Rust core and daemon
+        run: |
+          cargo test --workspace
+          cargo build --release -p daumhost-daemon
+
+      - name: Build & test Go server, CLI and bridge
+        shell: bash
+        run: |
+          mkdir -p bin
+          cd server
+          go test -v ./...
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          go build -o "../bin/daumhost${EXT}" ./cmd/daumhost
+          go build -o "../bin/daumhost-bridge${EXT}" ./cmd/daumhost-bridge
+
+      - name: Build Web client (React + TypeScript + Vite)
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Stage daemon and web assets for Tauri desktop bundle
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/resources/web
+          cp target/release/daumhostd.exe apps/desktop/src-tauri/resources/daumhostd.exe
+          cp -r apps/web/dist/* apps/desktop/src-tauri/resources/web/
+          node -e '
+            const fs = require("fs");
+            const p = "apps/desktop/src-tauri/tauri.conf.json";
+            const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+            cfg.bundle.resources = ["resources/**/*"];
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Build Tauri 2 desktop client (Linux)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop/src-tauri
+        run: cargo build --release
+
+      - name: Build Tauri 2 desktop client and Windows installers (NSIS + MSI)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install
+          npx tauri build --bundles nsis,msi
+
+      - name: Run CLI + Daemon E2E regression tests
+        run: node scripts/e2e_cli.mjs
+
+      - name: Run Bidirectional Relay Auth & GitHub Auto-Update E2E tests
+        run: node scripts/e2e_relay_and_update.mjs
+
+      - name: Run Signed Release Manifest, Restart & Real-Failure Rollback E2E verification
+        run: node scripts/e2e_release_verify.mjs
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-v1
+
+      - name: Install Playwright Chromium for UI interaction tests
+        shell: bash
+        run: |
+          npm install --no-save playwright
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+
+      - name: Run UI interactive tests and capture screenshots
+        run: node scripts/e2e_ui.mjs
+
+      - name: Desktop + Daemon real linkage smoke test (Linux / Xvfb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/logs ci-artifacts/screenshots /tmp/daumhost-desk-data
+          # Launch daumhost-desktop directly WITHOUT pre-starting daumhostd to prove real desktop->daemon spawn linkage
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            export DAUMHOST_PORT=17720
+            export DAUMHOST_UI_PORT=17820
+            export DAUMHOST_DATA_DIR=/tmp/daumhost-desk-data
+            export DAUMHOST_WEB_DIST="$(pwd)/apps/web/dist"
+            export DAUMHOST_DAEMON_BIN="$(pwd)/target/release/daumhostd"
+            ./apps/desktop/src-tauri/target/release/daumhost-desktop > ci-artifacts/logs/desktop-app-linux.log 2>&1 &
+            APP_PID=$!
+            trap "kill $APP_PID 2>/dev/null || true; pkill -x daumhostd 2>/dev/null || true" EXIT
+
+            READY=0
+            for i in $(seq 1 40); do
+              if curl -sf http://127.0.0.1:17820/state >/dev/null 2>&1; then
+                READY=1
+                break
+              fi
+              sleep 0.25
+            done
+            if [[ "$READY" -ne 1 ]]; then
+              echo "Desktop app failed to launch daumhostd on port 17820"
+              exit 1
+            fi
+            kill -0 $APP_PID
+            sleep 3
+            scrot ci-artifacts/screenshots/06-desktop-linux.png || true
+          '
+
+      - name: Desktop + Daemon real linkage smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "ci-artifacts/logs","ci-artifacts/screenshots","$env:TEMP\daumhost-desk-data" | Out-Null
+          $env:DAUMHOST_PORT = "17720"
+          $env:DAUMHOST_UI_PORT = "17820"
+          $env:DAUMHOST_DATA_DIR = "$env:TEMP\daumhost-desk-data"
+          $env:DAUMHOST_WEB_DIST = (Resolve-Path ".\apps\web\dist").Path
+          $env:DAUMHOST_DAEMON_BIN = (Resolve-Path ".\target\release\daumhostd.exe").Path
+
+          # Launch daumhost-desktop directly WITHOUT pre-starting daumhostd to prove real desktop->daemon spawn linkage
+          $app = Start-Process -FilePath ".\apps\desktop\src-tauri\target\release\daumhost-desktop.exe" -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:17820/state" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $ready) {
+              throw "daumhost-desktop.exe failed to spawn daumhostd.exe on port 17820"
+            }
+            Start-Sleep -Seconds 3
+            if ($app.HasExited) {
+              throw "daumhost-desktop.exe exited prematurely with code $($app.ExitCode)"
+            }
+
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+            $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bmp.Save((Resolve-Path "ci-artifacts/screenshots").Path + "\06-desktop-windows.png")
+            $gfx.Dispose()
+            $bmp.Dispose()
+          } finally {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+            Get-Process -Name "daumhostd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Collect installers, portable packages, and raw binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/dist ci-artifacts/installers ci-portable/web
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+
+          cp "target/release/daumhostd${EXT}" ci-artifacts/dist/
+          cp "bin/daumhost${EXT}" ci-artifacts/dist/
+          cp "bin/daumhost-bridge${EXT}" ci-artifacts/dist/
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" ci-artifacts/dist/
+
+          cp "target/release/daumhostd${EXT}" ci-portable/
+          cp "bin/daumhost${EXT}" ci-portable/
+          cp "bin/daumhost-bridge${EXT}" ci-portable/
+          cp "apps/desktop/src-tauri/target/release/daumhost-desktop${EXT}" ci-portable/
+          cp -r apps/web/dist/* ci-portable/web/
+
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'ci-portable/*' -DestinationPath 'ci-artifacts/installers/daumhost-windows-x86_64-portable.zip' -Force"
+            find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp {} ci-artifacts/installers/ \;
+          else
+            tar -czf ci-artifacts/installers/daumhost-linux-x86_64-portable.tar.gz -C ci-portable .
+          fi
+          rm -rf ci-portable
+          ls -lh ci-artifacts/installers/
+
+      - name: Upload Windows installers & portable package (ready for direct trial)
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daumhost-windows-installer-and-portable
+          path: ci-artifacts/installers
+          retention-days: 14
+
+      - name: Upload test screenshots, logs, and build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daumhost-${{ runner.os }}-artifacts
+          path: |
+            ci-artifacts/installers
+            ci-artifacts/screenshots
+            ci-artifacts/logs
+            ci-artifacts/dist
+          retention-days: 14
