@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build-and-verify:
     name: Build & Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.DAUMHOST_LINUX_RUNNER == 'colab' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "x64", "colab-cpu"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -36,27 +36,44 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies and build artifacts (workspace & Tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          prefix-key: "v1-ci"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+          cache: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+          cache: "npm"
+          cache-dependency-path: apps/web/package-lock.json
 
       - name: Install Linux desktop dependencies (WebKit2GTK + Xvfb + Screenshot)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            xvfb \
-            scrot
+          MISSING=()
+          for pkg in libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb scrot; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+              MISSING+=("$pkg")
+            fi
+          done
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            SUDO=""
+            if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+            ${SUDO} apt-get update
+            ${SUDO} apt-get install -y "${MISSING[@]}"
+          else
+            echo "All Linux desktop dependencies already installed (cache hit on persistent runner)."
+          fi
 
       - name: Build & test Rust core and daemon
         run: |
@@ -119,6 +136,14 @@ jobs:
       - name: Run Signed Release Manifest, Restart & Real-Failure Rollback E2E verification
         run: node scripts/e2e_release_verify.mjs
 
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-chromium-v1
+
       - name: Install Playwright Chromium for UI interaction tests
         shell: bash
         run: |
@@ -147,7 +172,7 @@ jobs:
             export DAUMHOST_DAEMON_BIN="$(pwd)/target/release/daumhostd"
             ./apps/desktop/src-tauri/target/release/daumhost-desktop > ci-artifacts/logs/desktop-app-linux.log 2>&1 &
             APP_PID=$!
-            trap "kill $APP_PID 2>/dev/null || true; pkill -f daumhostd || true" EXIT
+            trap "kill $APP_PID 2>/dev/null || true; pkill -x daumhostd 2>/dev/null || true" EXIT
 
             READY=0
             for i in $(seq 1 40); do
